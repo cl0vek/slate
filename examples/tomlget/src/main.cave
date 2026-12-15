@@ -1,0 +1,99 @@
+// tomlget: read a value from a TOML file.
+//
+//     tomlget FILE [KEY.PATH]
+//
+// With a KEY.PATH such as `package.name` or `bin.0.path` (a number indexes an
+// array), prints the value there: a string as its text, any other scalar and
+// an array as TOML writes it, and a table as a TOML document. Without a path,
+// prints the whole file as normalised TOML: comments dropped, one canonical
+// spelling for every value, plain keys before sections.
+//
+// Exit status: 0 on success, 1 when the file cannot be read, is not valid
+// TOML (the message gives the line and column), or has no such key, and 2
+// for a usage error.
+
+use slate::Kind
+
+fn is_string(k: Kind) -> bool {
+    match k {
+        String => { return true }
+        _ => { return false }
+    }
+}
+
+fn is_table(k: Kind) -> bool {
+    match k {
+        Table => { return true }
+        _ => { return false }
+    }
+}
+
+// Write "tomlget: NAME: " and what the caller appended to `detail`.
+fn complain(name: &bytes, detail: &bytes) -> i32 {
+    var msg: bytes = seq_new()
+    std::append_str(&mut msg, "tomlget: ")
+    std::append_bytes(&mut msg, name)
+    std::append_str(&mut msg, ": ")
+    std::append_bytes(&mut msg, detail)
+    push(msg, '\n')
+    let w = fs::write_all(2, &msg)
+    return 1
+}
+
+fn main() -> i32 {
+    let argc = args::count()
+    if argc != 2 && argc != 3 {
+        let w = fs::write_str(2, "usage: tomlget FILE [KEY.PATH]\n")
+        return 2
+    }
+    var file: bytes = seq_new()
+    let got_file = args::get(1, &mut file)
+    var key: bytes = seq_new()
+    if argc == 3 {
+        let got_key = args::get(2, &mut key)
+    }
+    var detail: bytes = seq_new()
+    match fs::read_all_bytes(&file) {
+        Ok(text) => {
+            match slate::parse(&text) {
+                Ok(doc) => {
+                    // A path is text; one that is not UTF-8 names no key.
+                    var id = -1
+                    match std::try_to_str(std::clone_bytes(&key)) {
+                        Ok(path) => { id = slate::get_path(&doc, &path) }
+                        Err(raw) => { }
+                    }
+                    if id < 0 {
+                        std::append_str(&mut detail, "no such key: ")
+                        std::append_bytes(&mut detail, &key)
+                        return complain(&file, &detail)
+                    }
+                    var out: bytes = seq_new()
+                    let k = slate::kind(&doc, id)
+                    if is_table(k) {
+                        let done = slate::serialize_table(&doc, id, &mut out)
+                    } else {
+                        if is_string(k) {
+                            let done = slate::string_copy(&doc, id, &mut out)
+                        } else {
+                            let done = slate::serialize_value(&doc, id, &mut out)
+                        }
+                        push(out, '\n')
+                    }
+                    if !fs::write_all(1, &out) {
+                        return 1
+                    }
+                    return 0
+                }
+                Err(e) => {
+                    slate::append_error(&mut detail, e)
+                    return complain(&file, &detail)
+                }
+            }
+        }
+        Err(e) => {
+            std::append_str(&mut detail, "cannot read file")
+            return complain(&file, &detail)
+        }
+    }
+}

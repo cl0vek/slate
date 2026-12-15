@@ -1,0 +1,3036 @@
+// Tests for Slate. Run from the package directory:
+//
+//     cave test tests/slate_test.cave --dep slate=src
+//
+// The cases follow the categories of the toml-test suite
+// (https://github.com/toml-lang/toml-test): valid and invalid documents for
+// keys, strings, integers, floats, booleans, dates and times, arrays, inline
+// tables, tables, arrays of tables, comments, control characters and
+// encoding. They are written from the TOML 1.0.0 specification
+// (https://toml.io/en/v1.0.0), and the examples of the specification are
+// included as whole documents.
+//
+// Every valid document goes through `load`, which also checks that the
+// document survives `serialize` and `parse` unchanged. Every invalid document
+// goes through `bad`, which checks the error's kind and line.
+
+use std::Option
+use std::Result
+use slate::Document
+use slate::DateTime
+use slate::ErrorKind
+use slate::Kind
+use slate::ParseError
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn ek(k: ErrorKind) -> i32 {
+    match k {
+        TooLarge => { return 1 }
+        InvalidUtf8 => { return 2 }
+        ControlCharacter => { return 3 }
+        UnexpectedEnd => { return 4 }
+        UnexpectedCharacter => { return 5 }
+        InvalidKey => { return 6 }
+        InvalidValue => { return 7 }
+        UnterminatedString => { return 8 }
+        InvalidEscape => { return 9 }
+        InvalidNumber => { return 10 }
+        IntegerOutOfRange => { return 11 }
+        FloatOutOfRange => { return 12 }
+        InvalidDateTime => { return 13 }
+        DuplicateKey => { return 14 }
+        DuplicateTable => { return 15 }
+        NotATable => { return 16 }
+        ImmutableTable => { return 17 }
+        StaticArray => { return 18 }
+        TooDeep => { return 19 }
+    }
+}
+
+fn kc(k: Kind) -> i32 {
+    match k {
+        Missing => { return 0 }
+        String => { return 1 }
+        Integer => { return 2 }
+        Float => { return 3 }
+        Boolean => { return 4 }
+        OffsetDateTime => { return 5 }
+        LocalDateTime => { return 6 }
+        LocalDate => { return 7 }
+        LocalTime => { return 8 }
+        Array => { return 9 }
+        Table => { return 10 }
+    }
+}
+
+fn show_error(e: ParseError) {
+    var msg: bytes = seq_new()
+    slate::append_error(&mut msg, e)
+    print(&msg)
+}
+
+// A document that no test expects, returned when loading fails.
+fn failed_load() -> Document {
+    var doc = slate::new_document()
+    let id = slate::set_bool(&mut doc, 0, "load failed", true)
+    return doc
+}
+
+// Parse a document that must be valid, and check the round trip: its
+// serialized text parses to an equal document and serializes to the same
+// text again.
+fn load_bytes(src: &[u8]) -> Document {
+    match slate::parse(src) {
+        Ok(doc) => {
+            var text: bytes = seq_new()
+            slate::serialize(&doc, &mut text)
+            match slate::parse(&text) {
+                Ok(again) => {
+                    var text2: bytes = seq_new()
+                    slate::serialize(&again, &mut text2)
+                    if slate::equal(&doc, &again) && slate::equal(&again, &doc) && std::bytes_eq(&text, &text2) {
+                        return doc
+                    }
+                    print("round trip differs:")
+                    print(&text)
+                }
+                Err(e) => {
+                    print("serialized text does not parse:")
+                    print(&text)
+                    show_error(e)
+                }
+            }
+        }
+        Err(e) => {
+            print("expected a valid document:")
+            show_error(e)
+        }
+    }
+    return failed_load()
+}
+
+fn load(text: &str) -> Document {
+    let src = std::bytes_from_str(text)
+    return load_bytes(&src)
+}
+
+// The document is rejected with this kind of error on this line.
+fn bad_bytes(src: &[u8], want: ErrorKind, line: i32) -> bool {
+    match slate::parse(src) {
+        Ok(doc) => {
+            print("expected an error, but the document parsed")
+            return false
+        }
+        Err(e) => {
+            if ek(e.kind) == ek(want) && e.line == line {
+                return true
+            }
+            print("wrong error:")
+            show_error(e)
+            return false
+        }
+    }
+}
+
+fn bad(text: &str, want: ErrorKind, line: i32) -> bool {
+    let src = std::bytes_from_str(text)
+    return bad_bytes(&src, want, line)
+}
+
+// Append `text` and a newline: one line of a longer document.
+fn ln(out: &mut bytes, text: &str) {
+    std::append_str(out, text)
+    push(out, '\n')
+}
+
+fn int_at(doc: &Document, path: &str, want: i64) -> bool {
+    match slate::as_i64(doc, slate::get_path(doc, path)) {
+        Some(v) => {
+            if v != want {
+                print(path)
+                print(v)
+            }
+            return v == want
+        }
+        None => {
+            print("not an integer:")
+            print(path)
+            return false
+        }
+    }
+}
+
+// Node `id` is the integer `want`.
+fn id_int(doc: &Document, id: i32, want: i64) -> bool {
+    match slate::as_i64(doc, id) {
+        Some(v) => { return v == want }
+        None => { return false }
+    }
+}
+
+fn float_at(doc: &Document, path: &str, want: f64) -> bool {
+    let id = slate::get_path(doc, path)
+    if kc(slate::kind(doc, id)) != 3 {
+        print("not a float:")
+        print(path)
+        return false
+    }
+    match slate::as_f64(doc, id) {
+        Some(v) => {
+            if v != want {
+                print(path)
+                print(v)
+            }
+            return v == want
+        }
+        None => { return false }
+    }
+}
+
+fn bool_at(doc: &Document, path: &str, want: bool) -> bool {
+    match slate::as_bool(doc, slate::get_path(doc, path)) {
+        Some(v) => { return v == want }
+        None => {
+            print("not a boolean:")
+            print(path)
+            return false
+        }
+    }
+}
+
+fn str_is(doc: &Document, id: i32, want: &str) -> bool {
+    if slate::string_eq(doc, id, want) {
+        return true
+    }
+    var got: bytes = seq_new()
+    if slate::string_copy(doc, id, &mut got) {
+        print("string differs:")
+        print(&got)
+    } else {
+        print("not a string")
+    }
+    return false
+}
+
+fn str_at(doc: &Document, path: &str, want: &str) -> bool {
+    return str_is(doc, slate::get_path(doc, path), want)
+}
+
+// The string value of the root key `key` is `want`.
+fn sv(text: &str, want: &str) -> bool {
+    let doc = load(text)
+    return str_at(&doc, "s", want)
+}
+
+fn kind_at(doc: &Document, path: &str, want: Kind) -> bool {
+    let got = kc(slate::kind(doc, slate::get_path(doc, path)))
+    if got != kc(want) {
+        print(path)
+        print(got)
+    }
+    return got == kc(want)
+}
+
+fn date(y: i32, mo: i32, d: i32) -> DateTime {
+    return DateTime {
+        year: y, month: mo, day: d, hour: 0, minute: 0, second: 0, nanosecond: 0,
+        offset_minutes: 0, has_date: true, has_time: false, has_offset: false,
+    }
+}
+
+fn time(h: i32, mi: i32, s: i32, ns: i32) -> DateTime {
+    return DateTime {
+        year: 0, month: 0, day: 0, hour: h, minute: mi, second: s, nanosecond: ns,
+        offset_minutes: 0, has_date: false, has_time: true, has_offset: false,
+    }
+}
+
+fn date_time(y: i32, mo: i32, d: i32, h: i32, mi: i32, s: i32, ns: i32) -> DateTime {
+    return DateTime {
+        year: y, month: mo, day: d, hour: h, minute: mi, second: s, nanosecond: ns,
+        offset_minutes: 0, has_date: true, has_time: true, has_offset: false,
+    }
+}
+
+fn with_offset(dt: DateTime, minutes: i32) -> DateTime {
+    var r = dt
+    r.has_offset = true
+    r.offset_minutes = minutes
+    return r
+}
+
+fn same_dt(a: DateTime, b: DateTime) -> bool {
+    return a.year == b.year && a.month == b.month && a.day == b.day && a.hour == b.hour &&
+        a.minute == b.minute && a.second == b.second && a.nanosecond == b.nanosecond &&
+        a.offset_minutes == b.offset_minutes && a.has_date == b.has_date &&
+        a.has_time == b.has_time && a.has_offset == b.has_offset
+}
+
+fn dt_at(doc: &Document, path: &str, want: DateTime) -> bool {
+    match slate::as_date_time(doc, slate::get_path(doc, path)) {
+        Some(v) => {
+            if !same_dt(v, want) {
+                print("date-time differs:")
+                print(path)
+            }
+            return same_dt(v, want)
+        }
+        None => {
+            print("not a date or time:")
+            print(path)
+            return false
+        }
+    }
+}
+
+// The single root value `v` of the document is this date-time.
+fn dv(text: &str, want: DateTime) -> bool {
+    let doc = load(text)
+    return dt_at(&doc, "v", want)
+}
+
+// The serialized form of the document is exactly `want`.
+fn writes(doc: &Document, want: &str) -> bool {
+    var out: bytes = seq_new()
+    slate::serialize(doc, &mut out)
+    if !std::bytes_eq_str(&out, want) {
+        print("serialized as:")
+        print(&out)
+        return false
+    }
+    return true
+}
+
+// `text` with byte `c` inserted at offset `at`.
+fn with_byte(text: &str, at: i32, c: u8) -> bytes {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_byte_slice(&mut out, src[0:at])
+    push(out, c)
+    std::append_byte_slice(&mut out, src[at:])
+    return out
+}
+
+fn key_at(doc: &Document, table: i32, i: i32, want: &str) -> bool {
+    var k: bytes = seq_new()
+    if !slate::table_key_at(doc, table, i, &mut k) {
+        return false
+    }
+    if !std::bytes_eq_str(&k, want) {
+        print(&k)
+        return false
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Empty documents and comments
+// ---------------------------------------------------------------------------
+
+fn test_empty_document() -> bool {
+    let doc = load("")
+    return slate::table_len(&doc, 0) == 0 && kc(slate::kind(&doc, 0)) == 10 && writes(&doc, "")
+}
+
+fn test_whitespace_only_document() -> bool {
+    let doc = load(" \t \n\n\t\n   ")
+    return slate::table_len(&doc, 0) == 0
+}
+
+fn test_single_newline_documents() -> bool {
+    let a = load("\n")
+    let b = load("\r\n")
+    return slate::table_len(&a, 0) == 0 && slate::table_len(&b, 0) == 0
+}
+
+fn test_comment_only() -> bool {
+    let a = load("# just a comment")
+    let b = load("# one\n# two\n")
+    let c = load("#")
+    return slate::table_len(&a, 0) == 0 && slate::table_len(&b, 0) == 0 && slate::table_len(&c, 0) == 0
+}
+
+fn test_comment_everywhere() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "# Top comment.")
+    ln(&mut t, "  # Top comment.")
+    ln(&mut t, "")
+    ln(&mut t, "# [no-extraneous-groups-please]")
+    ln(&mut t, "[group] # Comment")
+    ln(&mut t, "answer = 42 # Comment")
+    ln(&mut t, "# no-extraneous-keys-please = 999")
+    ln(&mut t, "more = [ # Comment")
+    ln(&mut t, "  # What about multiple # comments?")
+    ln(&mut t, "  42, 42, # Comments within arrays are fun.")
+    ln(&mut t, "  # What about multiple # comments?")
+    ln(&mut t, "# Can you handle it?")
+    ln(&mut t, "  42 # Is there no escape?")
+    ln(&mut t, "  ] # Hopefully not.")
+    ln(&mut t, "dt = 2010-02-03T10:20:30Z # with a date")
+    ln(&mut t, "f = 1.5#tight")
+    std::append_str(&mut t, "# at the end, no newline")
+    let doc = load_bytes(&t)
+    return int_at(&doc, "group.answer", 42) && slate::array_len(&doc, slate::get_path(&doc, "group.more")) == 3 &&
+        int_at(&doc, "group.more.2", 42) && float_at(&doc, "group.f", 1.5) &&
+        slate::table_len(&doc, 0) == 1 && slate::table_len(&doc, slate::get(&doc, 0, "group")) == 4
+}
+
+fn test_comment_hash_in_string() -> bool {
+    let doc = load("a = \"# not a comment\" # a comment\nb = '# nor this'\n")
+    return str_at(&doc, "a", "# not a comment") && str_at(&doc, "b", "# nor this")
+}
+
+fn test_comment_with_tab_and_unicode() -> bool {
+    let doc = load("# tab\there, and \xc3\xa9 \xe2\x82\xac \xf0\x9f\x98\x80\na = 1 #\ttab\n")
+    return int_at(&doc, "a", 1)
+}
+
+fn test_comment_crlf() -> bool {
+    let doc = load("# comment\r\na = 1 # c\r\n# last\r\n")
+    return int_at(&doc, "a", 1)
+}
+
+fn test_comment_no_space_needed() -> bool {
+    let doc = load("a = 1#c\nb = \"x\"#c\nc = [1]#c\nd = {}#c\n[t]#c\n")
+    return int_at(&doc, "a", 1) && str_at(&doc, "b", "x") && kind_at(&doc, "t", Kind::Table)
+}
+
+fn test_invalid_comment_control_characters() -> bool {
+    var ok = true
+    var bytes_list: bytes = seq_new()
+    push(bytes_list, 0)
+    push(bytes_list, 1)
+    push(bytes_list, 8)
+    push(bytes_list, 11)
+    push(bytes_list, 12)
+    push(bytes_list, 14)
+    push(bytes_list, 31)
+    push(bytes_list, 127)
+    for c in bytes_list {
+        let src = with_byte("a = 1\n# comment\nb = 2\n", 10, c)
+        ok = ok && bad_bytes(&src, ErrorKind::ControlCharacter, 2)
+    }
+    return ok
+}
+
+fn test_invalid_comment_bare_cr() -> bool {
+    let src = with_byte("# comment more\na = 1\n", 9, '\r')
+    let end = with_byte("a = 1 # c\n", 8, '\r')
+    return bad_bytes(&src, ErrorKind::ControlCharacter, 1) && bad_bytes(&end, ErrorKind::ControlCharacter, 1)
+}
+
+fn test_invalid_comment_utf8() -> bool {
+    let src = with_byte("a = 1\n# comment\n", 9, 255)
+    return bad_bytes(&src, ErrorKind::InvalidUtf8, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+fn test_key_bare() -> bool {
+    let doc = load("key = 1\nbare_key = 2\nbare-key = 3\n1234 = 4\n-_- = 5\nA-Z_a-z_0-9 = 6\n")
+    return int_at(&doc, "key", 1) && int_at(&doc, "bare_key", 2) && int_at(&doc, "bare-key", 3) &&
+        int_at(&doc, "1234", 4) && int_at(&doc, "-_-", 5) && int_at(&doc, "A-Z_a-z_0-9", 6)
+}
+
+fn test_key_no_space_around_equals() -> bool {
+    let doc = load("a=1\nb =2\nc= 3\n\td\t=\t4\n")
+    return int_at(&doc, "a", 1) && int_at(&doc, "b", 2) && int_at(&doc, "c", 3) && int_at(&doc, "d", 4)
+}
+
+fn test_key_quoted() -> bool {
+    let doc = load("\"127.0.0.1\" = 1\n\"character encoding\" = 2\n\"\xca\x8e\xc7\x9d\xca\x9e\" = 3\n'key2' = 4\n'quoted \"value\"' = 5\n")
+    return check_quoted(&doc)
+}
+
+fn check_quoted(doc: &Document) -> bool {
+    return id_int(doc, slate::get(doc, 0, "127.0.0.1"), 1) && id_int(doc, slate::get(doc, 0, "character encoding"), 2) &&
+        id_int(doc, slate::get(doc, 0, "\xca\x8e\xc7\x9d\xca\x9e"), 3) && id_int(doc, slate::get(doc, 0, "quoted \"value\""), 5) &&
+        int_at(doc, "key2", 4) && slate::get_path(doc, "127.0.0.1") == -1
+}
+
+fn test_key_empty_quoted() -> bool {
+    let a = load("\"\" = 1\n")
+    let b = load("'' = 2\n")
+    return slate::get(&a, 0, "") == 1 && slate::get(&b, 0, "") == 1 && writes(&a, "\"\" = 1\n") &&
+        bad("\"\" = 1\n'' = 2\n", ErrorKind::DuplicateKey, 2)
+}
+
+fn test_key_escapes() -> bool {
+    let doc = load("\"a\\tb\\u00E9\\\"\" = 1\n'c\\td' = 2\n")
+    return slate::get(&doc, 0, "a\tb\xc3\xa9\"") == 1 && slate::get(&doc, 0, "c\\td") == 2
+}
+
+fn test_key_dotted() -> bool {
+    let doc = load("name = \"Orange\"\nphysical.color = \"orange\"\nphysical.shape = \"round\"\nsite.\"google.com\" = true\n")
+    let site = slate::get(&doc, 0, "site")
+    return str_at(&doc, "name", "Orange") && str_at(&doc, "physical.color", "orange") &&
+        str_at(&doc, "physical.shape", "round") && kind_at(&doc, "physical", Kind::Table) &&
+        slate::table_len(&doc, site) == 1 && key_at(&doc, site, 0, "google.com") && slate::table_len(&doc, 0) == 3
+}
+
+fn test_key_dotted_whitespace() -> bool {
+    let doc = load("fruit.name = \"banana\"\nfruit. color = \"yellow\"\nfruit . flavor = \"banana\"\n  a\t.\tb\t=\t1\n")
+    return str_at(&doc, "fruit.name", "banana") && str_at(&doc, "fruit.color", "yellow") &&
+        str_at(&doc, "fruit.flavor", "banana") && int_at(&doc, "a.b", 1)
+}
+
+fn test_key_dotted_numeric() -> bool {
+    let doc = load("3.14159 = \"pi\"\n1.2 = 3\n")
+    return str_at(&doc, "3.14159", "pi") && kind_at(&doc, "3", Kind::Table) && int_at(&doc, "1.2", 3)
+}
+
+fn test_key_dotted_out_of_order() -> bool {
+    let doc = load("apple.type = \"fruit\"\norange.type = \"fruit\"\napple.skin = \"thin\"\norange.skin = \"thick\"\napple.color = \"red\"\norange.color = \"orange\"\n")
+    return slate::table_len(&doc, 0) == 2 && slate::table_len(&doc, slate::get(&doc, 0, "apple")) == 3 &&
+        str_at(&doc, "orange.skin", "thick") && str_at(&doc, "apple.color", "red")
+}
+
+fn test_key_dotted_deeper() -> bool {
+    let doc = load("a.b.c = 1\na.b.d = 2\na.e.f = 3\n\"x\".'y'.z = 4\n")
+    return int_at(&doc, "a.b.c", 1) && int_at(&doc, "a.b.d", 2) && int_at(&doc, "a.e.f", 3) && int_at(&doc, "x.y.z", 4)
+}
+
+fn test_key_quoted_equals_bare() -> bool {
+    return bad("a = 1\n\"a\" = 2\n", ErrorKind::DuplicateKey, 2) && bad("a = 1\n'a' = 2\n", ErrorKind::DuplicateKey, 2) &&
+        bad("\"a\\u0062\" = 1\nab = 2\n", ErrorKind::DuplicateKey, 2)
+}
+
+fn test_key_order_is_kept() -> bool {
+    let doc = load("zebra = 1\napple = 2\n\"mid dle\" = 3\n[t]\nb = 1\na = 2\n")
+    let t = slate::get(&doc, 0, "t")
+    var none: bytes = seq_new()
+    return key_at(&doc, 0, 0, "zebra") && key_at(&doc, 0, 1, "apple") && key_at(&doc, 0, 2, "mid dle") &&
+        key_at(&doc, 0, 3, "t") && key_at(&doc, t, 0, "b") && key_at(&doc, t, 1, "a") &&
+        !slate::table_key_at(&doc, 0, 4, &mut none) && !slate::table_key_at(&doc, 0, -1, &mut none) && len(none) == 0
+}
+
+fn test_key_keywords_as_keys() -> bool {
+    let doc = load("true = 1\nfalse = 2\ninf = 3\nnan = 4\n2024-01-01 = 5\n")
+    return int_at(&doc, "true", 1) && int_at(&doc, "false", 2) && int_at(&doc, "inf", 3) && int_at(&doc, "nan", 4) &&
+        int_at(&doc, "2024-01-01", 5)
+}
+
+fn test_invalid_key_missing() -> bool {
+    return bad("= 1\n", ErrorKind::InvalidKey, 1) && bad("a = 1\n = 2\n", ErrorKind::InvalidKey, 2) &&
+        bad("a = 1\n\n=", ErrorKind::InvalidKey, 3)
+}
+
+fn test_invalid_key_without_value() -> bool {
+    return bad("key\n", ErrorKind::UnexpectedCharacter, 1) && bad("key", ErrorKind::UnexpectedEnd, 1) &&
+        bad("key = \n", ErrorKind::InvalidValue, 1) && bad("key =", ErrorKind::UnexpectedEnd, 1) &&
+        bad("a = 1\nkey = # comment\n", ErrorKind::InvalidValue, 2)
+}
+
+fn test_invalid_key_dots() -> bool {
+    return bad("a. = 1\n", ErrorKind::InvalidKey, 1) && bad(".a = 1\n", ErrorKind::InvalidKey, 1) &&
+        bad("a..b = 1\n", ErrorKind::InvalidKey, 1) && bad("a.b. = 1\n", ErrorKind::InvalidKey, 1) &&
+        bad("a.", ErrorKind::UnexpectedEnd, 1)
+}
+
+fn test_invalid_key_characters() -> bool {
+    return bad("a b = 1\n", ErrorKind::UnexpectedCharacter, 1) && bad("a!b = 1\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("\xc3\xa9 = 1\n", ErrorKind::InvalidKey, 1) && bad("a\xc3\xa9 = 1\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("$ = 1\n", ErrorKind::InvalidKey, 1) && bad("a: 1\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("+a = 1\n", ErrorKind::InvalidKey, 1)
+}
+
+fn test_invalid_key_two_on_a_line() -> bool {
+    return bad("a = 1 b = 2\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = \"x\" \"y\"\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("\n\na = 1, b = 2\n", ErrorKind::UnexpectedCharacter, 3)
+}
+
+fn test_invalid_key_multiline_string() -> bool {
+    return bad("\"\"\"k\"\"\" = 1\n", ErrorKind::InvalidKey, 1) && bad("'''k''' = 1\n", ErrorKind::InvalidKey, 1) &&
+        bad("a = 1\n\"\"\"\"\"\" = 1\n", ErrorKind::InvalidKey, 2)
+}
+
+fn test_invalid_key_unterminated_quote() -> bool {
+    return bad("\"a = 1\n", ErrorKind::UnterminatedString, 1) && bad("'a = 1\n", ErrorKind::UnterminatedString, 1) &&
+        bad("\"a\nb\" = 1\n", ErrorKind::UnterminatedString, 1) && bad("\"a\\q\" = 1\n", ErrorKind::InvalidEscape, 1)
+}
+
+fn test_invalid_key_duplicate() -> bool {
+    return bad("a = 1\na = 2\n", ErrorKind::DuplicateKey, 2) && bad("a = 1\nb = 2\n\na = 1\n", ErrorKind::DuplicateKey, 4) &&
+        bad("a.b = 1\na.b = 2\n", ErrorKind::DuplicateKey, 2) && bad("a.b = 1\na = 2\n", ErrorKind::DuplicateKey, 2) &&
+        bad("[t]\nx = 1\nx = 2\n", ErrorKind::DuplicateKey, 3)
+}
+
+fn test_invalid_key_through_value() -> bool {
+    return bad("a = 1\na.b = 2\n", ErrorKind::NotATable, 2) && bad("a = \"s\"\na.b.c = 2\n", ErrorKind::NotATable, 2) &&
+        bad("a = [1]\na.b = 2\n", ErrorKind::NotATable, 2) && bad("a.b = 1\na.b.c = 2\n", ErrorKind::NotATable, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Strings
+// ---------------------------------------------------------------------------
+
+fn test_string_basic() -> bool {
+    return sv("s = \"hello\"", "hello") && sv("s = \"\"", "") && sv("s = \"a 'b' c # d\"", "a 'b' c # d") &&
+        sv("s = \"\ttab\"", "\ttab")
+}
+
+fn test_string_escapes() -> bool {
+    return sv("s = \"\\b\\t\\n\\f\\r\\\"\\\\\"", "\x08\t\n\x0c\r\"\\") &&
+        sv("s = \"I'm a string. \\\"You can quote me\\\". Name\\tJos\\u00E9\\nLocation\\tSF.\"", "I'm a string. \"You can quote me\". Name\tJos\xc3\xa9\nLocation\tSF.")
+}
+
+fn test_string_unicode_escapes() -> bool {
+    return sv("s = \"\\u0041\\u00e9\\u20AC\\U0001F600\"", "A\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80") &&
+        sv("s = \"\\U00000041\\uD7FF\\uE000\\U0010FFFF\"", "A\xed\x9f\xbf\xee\x80\x80\xf4\x8f\xbf\xbf") &&
+        sv("s = \"\\u007F\\u0080\\u07FF\\u0800\\uFFFF\\U00010000\"", "\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xef\xbf\xbf\xf0\x90\x80\x80")
+}
+
+fn test_string_escaped_nul() -> bool {
+    let doc = load("s = \"a\\u0000b\"")
+    var got: bytes = seq_new()
+    let ok = slate::string_copy(&doc, slate::get(&doc, 0, "s"), &mut got)
+    return ok && len(got) == 3 && got[0] == 'a' && got[1] == 0 && got[2] == 'b' && writes(&doc, "s = \"a\\u0000b\"\n")
+}
+
+fn test_string_raw_utf8() -> bool {
+    return sv("s = \"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\"", "\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80") &&
+        sv("s = '\xce\xb4\xe6\x97\xa5\xe6\x9c\xac'", "\xce\xb4\xe6\x97\xa5\xe6\x9c\xac")
+}
+
+fn test_string_literal() -> bool {
+    return sv("s = 'C:\\Users\\nodejs\\templates'", "C:\\Users\\nodejs\\templates") &&
+        sv("s = '\\\\ServerX\\admin$\\system32\\'", "\\\\ServerX\\admin$\\system32\\") &&
+        sv("s = 'Tom \"Dubs\" Preston-Werner'", "Tom \"Dubs\" Preston-Werner") &&
+        sv("s = '<\\i\\c*\\s*>'", "<\\i\\c*\\s*>") && sv("s = ''", "") && sv("s = '\t#'", "\t#")
+}
+
+fn test_string_multiline_first_newline_trimmed() -> bool {
+    return sv("s = \"\"\"\nRoses are red\nViolets are blue\"\"\"", "Roses are red\nViolets are blue") &&
+        sv("s = \"\"\"\n\nx\"\"\"", "\nx") && sv("s = \"\"\"x\n\"\"\"", "x\n") && sv("s = \"\"\"\r\nx\"\"\"", "x") &&
+        sv("s = '''\nx'''", "x") && sv("s = '''\r\n\r\nx'''", "\nx")
+}
+
+fn test_string_multiline_empty() -> bool {
+    return sv("s = \"\"\"\"\"\"", "") && sv("s = ''''''", "") && sv("s = \"\"\"\n\"\"\"", "") && sv("s = '''\n'''", "")
+}
+
+fn test_string_multiline_line_ending_backslash() -> bool {
+    let want = "The quick brown fox jumps over the lazy dog."
+    return sv("s = \"\"\"\nThe quick brown \\\n\n\n  fox jumps over \\\n    the lazy dog.\"\"\"", &want) &&
+        sv("s = \"\"\"\\\n       The quick brown \\\n       fox jumps over \\\n       the lazy dog.\\\n       \"\"\"", &want) &&
+        sv("s = \"\"\"The quick brown \\  \t \n  fox jumps over \\\r\n\r\n  the lazy dog.\"\"\"", &want) &&
+        sv("s = \"\"\"a\\\n\"\"\"", "a") && sv("s = \"\"\"a \\\n  \\\n  b\"\"\"", "a b")
+}
+
+fn test_string_multiline_quotes_inside() -> bool {
+    return sv("s = \"\"\"Here are two quotation marks: \"\". Simple enough.\"\"\"", "Here are two quotation marks: \"\". Simple enough.") &&
+        sv("s = \"\"\"Here are three quotation marks: \"\"\\\".\"\"\"", "Here are three quotation marks: \"\"\".") &&
+        sv("s = \"\"\"Here are fifteen quotation marks: \"\"\\\"\"\"\\\"\"\"\\\"\"\"\\\"\"\"\\\".\"\"\"", "Here are fifteen quotation marks: \"\"\"\"\"\"\"\"\"\"\"\"\"\"\".") &&
+        sv("s = \"\"\"a \"b\" c\"\"\"", "a \"b\" c")
+}
+
+fn test_string_multiline_quotes_at_the_ends() -> bool {
+    return sv("s = \"\"\"\"This,\" she said, \"is just a pointless statement.\"\"\"\"", "\"This,\" she said, \"is just a pointless statement.\"") &&
+        sv("s = \"\"\"a\"\"\"\"\"", "a\"\"") && sv("s = \"\"\"\"\"a\"\"\"", "\"\"a") && sv("s = \"\"\"\"\"\"\"", "\"") &&
+        sv("s = \"\"\"\"\"\"\"\"", "\"\"")
+}
+
+fn test_string_multiline_literal() -> bool {
+    return sv("s = '''I [dw]on't need \\d{2} apples'''", "I [dw]on't need \\d{2} apples") &&
+        sv("s = '''\nThe first newline is\ntrimmed in raw strings.\n   All other whitespace\n   is preserved.\n'''", "The first newline is\ntrimmed in raw strings.\n   All other whitespace\n   is preserved.\n") &&
+        sv("s = '''a \\\n b'''", "a \\\n b")
+}
+
+fn test_string_multiline_literal_quotes() -> bool {
+    return sv("s = ''''That,' she said, 'is still pointless.''''", "'That,' she said, 'is still pointless.'") &&
+        sv("s = '''Here are fifteen quotation marks: \"\"\"\"\"\"\"\"\"\"\"\"\"\"\"'''", "Here are fifteen quotation marks: \"\"\"\"\"\"\"\"\"\"\"\"\"\"\"") &&
+        sv("s = \"Here are fifteen apostrophes: '''''''''''''''\"", "Here are fifteen apostrophes: '''''''''''''''") &&
+        sv("s = '''a'''''", "a''") && sv("s = '''''a'''", "''a") && sv("s = ''''''''", "''")
+}
+
+fn test_string_multiline_crlf_becomes_lf() -> bool {
+    return sv("s = \"\"\"a\r\nb\r\n\"\"\"", "a\nb\n") && sv("s = '''a\r\nb\r\n'''", "a\nb\n") &&
+        sv("s = \"\"\"a\nb\\r\\n\"\"\"", "a\nb\r\n")
+}
+
+fn test_string_multiline_escapes() -> bool {
+    return sv("s = \"\"\"\\t\\u00E9\\\\ \\\"\"\"\"", "\t\xc3\xa9\\ \"") && sv("s = \"\"\"a\tb # c\"\"\"", "a\tb # c")
+}
+
+fn test_string_followed_by_things() -> bool {
+    let doc = load("a = \"x\"\t# c\nb = 'y'   \nc = \"\"\"z\"\"\" # c\nd = '''w'''\r\n")
+    return str_at(&doc, "a", "x") && str_at(&doc, "b", "y") && str_at(&doc, "c", "z") && str_at(&doc, "d", "w")
+}
+
+fn test_string_accessors() -> bool {
+    let doc = load("s = \"h\xc3\xa9llo\"\nn = 1\n")
+    let s = slate::get(&doc, 0, "s")
+    let n = slate::get(&doc, 0, "n")
+    var out: bytes = seq_new()
+    std::append_str(&mut out, "> ")
+    let copied = slate::string_copy(&doc, s, &mut out)
+    let refused = slate::string_copy(&doc, n, &mut out) || slate::string_copy(&doc, -1, &mut out)
+    return copied && !refused && std::bytes_eq_str(&out, "> h\xc3\xa9llo") && slate::string_len(&doc, s) == 6 &&
+        slate::string_len(&doc, n) == -1 && slate::string_len(&doc, 99) == -1 && slate::string_eq(&doc, s, "h\xc3\xa9llo") &&
+        !slate::string_eq(&doc, s, "hello") && !slate::string_eq(&doc, n, "1") && !slate::string_eq(&doc, -1, "")
+}
+
+fn test_invalid_string_unterminated() -> bool {
+    return bad("s = \"abc\n", ErrorKind::UnterminatedString, 1) && bad("s = \"abc", ErrorKind::UnterminatedString, 1) &&
+        bad("s = 'abc\n", ErrorKind::UnterminatedString, 1) && bad("s = 'abc", ErrorKind::UnterminatedString, 1) &&
+        bad("s = \"abc\r\n\"", ErrorKind::UnterminatedString, 1) && bad("s = \"", ErrorKind::UnterminatedString, 1) &&
+        bad("s = \"abc\\", ErrorKind::UnterminatedString, 1) && bad("s = \"abc\\\"", ErrorKind::UnterminatedString, 1)
+}
+
+fn test_invalid_string_multiline_unterminated() -> bool {
+    return bad("a = 1\ns = \"\"\"abc\nmore\n", ErrorKind::UnterminatedString, 2) && bad("s = '''abc\n\n", ErrorKind::UnterminatedString, 1) &&
+        bad("s = \"\"\"abc\"\"", ErrorKind::UnterminatedString, 1) && bad("s = '''abc''", ErrorKind::UnterminatedString, 1) &&
+        bad("s = \"\"\"", ErrorKind::UnterminatedString, 1) && bad("s = \"\"\"a\\", ErrorKind::UnterminatedString, 1) &&
+        bad("s = \"\"\"a\\\"\"\"", ErrorKind::UnterminatedString, 1)
+}
+
+fn test_invalid_string_escape() -> bool {
+    return bad("s = \"\\q\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\\x41\"", ErrorKind::InvalidEscape, 1) &&
+        bad("s = \"\\e\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\\ \"", ErrorKind::InvalidEscape, 1) &&
+        bad("s = \"\\'\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\\/\"", ErrorKind::InvalidEscape, 1) &&
+        bad("a = 1\ns = \"ok \\a\"", ErrorKind::InvalidEscape, 2) && bad("s = \"\\N\"", ErrorKind::InvalidEscape, 1)
+}
+
+fn test_invalid_string_unicode_escape() -> bool {
+    return bad("s = \"\\u12\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\\u12G4\"", ErrorKind::InvalidEscape, 1) &&
+        bad("s = \"\\U0001F60\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\\u\"", ErrorKind::InvalidEscape, 1) &&
+        bad("s = \"\\u00", ErrorKind::InvalidEscape, 1) && bad("s = \"\"\"\\U0000\"\"\"", ErrorKind::InvalidEscape, 1)
+}
+
+fn test_invalid_string_escape_not_scalar() -> bool {
+    return bad("s = \"\\uD800\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\\uDFFF\"", ErrorKind::InvalidEscape, 1) &&
+        bad("s = \"\\uD83D\\uDE00\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\\U00110000\"", ErrorKind::InvalidEscape, 1) &&
+        bad("s = \"\\UFFFFFFFF\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\"\"\\U0000D800\"\"\"", ErrorKind::InvalidEscape, 1)
+}
+
+fn test_invalid_string_multiline_too_many_quotes() -> bool {
+    return bad("s = \"\"\"a\"\"\"\"\"\"", ErrorKind::UnexpectedCharacter, 1) && bad("s = '''a''''''", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("s = \"\"\"\"\"\"\"\"\"", ErrorKind::UnexpectedCharacter, 1) && bad("s = '''a'''b'''", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_invalid_string_multiline_backslash_then_text() -> bool {
+    return bad("s = \"\"\"a \\ b\nc\"\"\"", ErrorKind::InvalidEscape, 1) && bad("s = \"\"\"\nfoo \\ \\n\nbar\"\"\"", ErrorKind::InvalidEscape, 2) &&
+        bad("s = \"\"\"\na\nb \\q\"\"\"", ErrorKind::InvalidEscape, 3)
+}
+
+fn test_invalid_string_text_after() -> bool {
+    return bad("s = \"a\"b\n", ErrorKind::UnexpectedCharacter, 1) && bad("s = 'a' 'b'\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("s = \"\"\"a\"\"\" x\n", ErrorKind::UnexpectedCharacter, 1) && bad("s = \"a\" = 1\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_invalid_string_bare_word() -> bool {
+    return bad("s = abc\n", ErrorKind::InvalidValue, 1) && bad("s = a\"b\"\n", ErrorKind::InvalidValue, 1) &&
+        bad("\ns = $\n", ErrorKind::InvalidValue, 2) && bad("s = \\u0041\n", ErrorKind::InvalidValue, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Integers
+// ---------------------------------------------------------------------------
+
+fn test_integer_decimal() -> bool {
+    let doc = load("a = +99\nb = 42\nc = 0\nd = -17\ne = +0\nf = -0\n")
+    return int_at(&doc, "a", 99) && int_at(&doc, "b", 42) && int_at(&doc, "c", 0) && int_at(&doc, "d", -17) &&
+        int_at(&doc, "e", 0) && int_at(&doc, "f", 0) && kind_at(&doc, "a", Kind::Integer)
+}
+
+fn test_integer_underscores() -> bool {
+    let doc = load("a = 1_000\nb = 5_349_221\nc = 53_49_221\nd = 1_2_3_4_5\ne = -1_0\nf = +9_9\n")
+    return int_at(&doc, "a", 1000) && int_at(&doc, "b", 5349221) && int_at(&doc, "c", 5349221) &&
+        int_at(&doc, "d", 12345) && int_at(&doc, "e", -10) && int_at(&doc, "f", 99)
+}
+
+fn test_integer_hex() -> bool {
+    let doc = load("a = 0xDEADBEEF\nb = 0xdeadbeef\nc = 0xdead_beef\nd = 0x0\ne = 0x00_1F\nf = 0xAbCd\n")
+    return int_at(&doc, "a", 3735928559) && int_at(&doc, "b", 3735928559) && int_at(&doc, "c", 3735928559) &&
+        int_at(&doc, "d", 0) && int_at(&doc, "e", 31) && int_at(&doc, "f", 43981)
+}
+
+fn test_integer_octal_and_binary() -> bool {
+    let doc = load("a = 0o01234567\nb = 0o755\nc = 0b11010110\nd = 0b0\ne = 0o7_7\nf = 0b1_0_1\n")
+    return int_at(&doc, "a", 342391) && int_at(&doc, "b", 493) && int_at(&doc, "c", 214) && int_at(&doc, "d", 0) &&
+        int_at(&doc, "e", 63) && int_at(&doc, "f", 5)
+}
+
+fn test_integer_limits() -> bool {
+    let doc = load("max = 9223372036854775807\nmin = -9223372036854775808\nhex = 0x7FFFFFFFFFFFFFFF\noct = 0o777777777777777777777\nbin = 0b111111111111111111111111111111111111111111111111111111111111111\nu = 9_223_372_036_854_775_807\n")
+    let max: i64 = 9223372036854775807
+    return int_at(&doc, "max", max) && int_at(&doc, "min", -max - 1) && int_at(&doc, "hex", max) &&
+        int_at(&doc, "oct", max) && int_at(&doc, "bin", max) && int_at(&doc, "u", max) &&
+        writes(&doc, "max = 9223372036854775807\nmin = -9223372036854775808\nhex = 9223372036854775807\noct = 9223372036854775807\nbin = 9223372036854775807\nu = 9223372036854775807\n")
+}
+
+fn test_integer_as_other_types() -> bool {
+    let doc = load("a = 3\n")
+    let a = slate::get(&doc, 0, "a")
+    var ok = true
+    match slate::as_f64(&doc, a) {
+        Some(v) => { ok = ok && v == 3.0 }
+        None => { ok = false }
+    }
+    match slate::as_bool(&doc, a) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match slate::as_date_time(&doc, a) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    return ok && slate::string_len(&doc, a) == -1
+}
+
+fn test_invalid_integer_out_of_range() -> bool {
+    return bad("a = 9223372036854775808\n", ErrorKind::IntegerOutOfRange, 1) &&
+        bad("a = -9223372036854775809\n", ErrorKind::IntegerOutOfRange, 1) &&
+        bad("a = +9223372036854775808\n", ErrorKind::IntegerOutOfRange, 1) &&
+        bad("\na = 123456789012345678901234567890\n", ErrorKind::IntegerOutOfRange, 2) &&
+        bad("a = 0x8000000000000000\n", ErrorKind::IntegerOutOfRange, 1) &&
+        bad("a = 0xFFFFFFFFFFFFFFFFFFFF\n", ErrorKind::IntegerOutOfRange, 1) &&
+        bad("a = 0o1000000000000000000000\n", ErrorKind::IntegerOutOfRange, 1) &&
+        bad("a = 0b1000000000000000000000000000000000000000000000000000000000000000\n", ErrorKind::IntegerOutOfRange, 1)
+}
+
+fn test_invalid_integer_leading_zero() -> bool {
+    return bad("a = 01\n", ErrorKind::InvalidNumber, 1) && bad("a = -01\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = +01\n", ErrorKind::InvalidNumber, 1) && bad("a = 00\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 0_0\n", ErrorKind::InvalidNumber, 1) && bad("a = [1, 012]\n", ErrorKind::InvalidNumber, 1)
+}
+
+fn test_invalid_integer_underscores() -> bool {
+    return bad("a = 1__0\n", ErrorKind::InvalidNumber, 1) && bad("a = 1_\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = _1\n", ErrorKind::InvalidValue, 1) && bad("a = -_1\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = 1_000_\n", ErrorKind::InvalidNumber, 1) && bad("a = 0x_1\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 0x1_\n", ErrorKind::InvalidNumber, 1) && bad("a = 0x1__2\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 0_x1\n", ErrorKind::InvalidNumber, 1) && bad("a = 0b_1\n", ErrorKind::InvalidNumber, 1)
+}
+
+fn test_invalid_integer_prefixes() -> bool {
+    return bad("a = 0x\n", ErrorKind::InvalidNumber, 1) && bad("a = 0o\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 0b\n", ErrorKind::InvalidNumber, 1) && bad("a = +0x1\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = -0b1\n", ErrorKind::InvalidNumber, 1) && bad("a = -0o7\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 0X1\n", ErrorKind::InvalidNumber, 1) && bad("a = 0O7\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 0B1\n", ErrorKind::InvalidNumber, 1)
+}
+
+fn test_invalid_integer_digits() -> bool {
+    return bad("a = 0o8\n", ErrorKind::InvalidNumber, 1) && bad("a = 0b2\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 0xG\n", ErrorKind::InvalidNumber, 1) && bad("a = 12a\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1-2\n", ErrorKind::InvalidNumber, 1) && bad("a = 0x-1\n", ErrorKind::InvalidNumber, 1)
+}
+
+fn test_invalid_integer_signs() -> bool {
+    return bad("a = ++1\n", ErrorKind::InvalidValue, 1) && bad("a = --1\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = +-1\n", ErrorKind::InvalidValue, 1) && bad("a = +\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = -\n", ErrorKind::InvalidValue, 1) && bad("a = + 1\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = 1+\n", ErrorKind::InvalidNumber, 1)
+}
+
+fn test_invalid_integer_text_after() -> bool {
+    return bad("a = 1 2\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = 1,\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = 1;\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = 1\\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Floats
+// ---------------------------------------------------------------------------
+
+fn test_float_fractional() -> bool {
+    let doc = load("a = +1.0\nb = 3.1415\nc = -0.01\nd = 0.5\ne = 123.456\n")
+    return float_at(&doc, "a", 1.0) && float_at(&doc, "b", 3.1415) && float_at(&doc, "c", -0.01) &&
+        float_at(&doc, "d", 0.5) && float_at(&doc, "e", 123.456)
+}
+
+fn test_float_exponent() -> bool {
+    let doc = load("a = 5e+22\nb = 1e06\nc = -2E-2\nd = 1e0\ne = 3E2\nf = 1e-0\ng = 0e0\nh = 1e0_3\n")
+    return float_at(&doc, "a", 5.0e22) && float_at(&doc, "b", 1000000.0) && float_at(&doc, "c", -0.02) &&
+        float_at(&doc, "d", 1.0) && float_at(&doc, "e", 300.0) && float_at(&doc, "f", 1.0) && float_at(&doc, "g", 0.0) &&
+        float_at(&doc, "h", 1000.0)
+}
+
+fn test_float_fraction_and_exponent() -> bool {
+    let doc = load("a = 6.626e-34\nb = 1.5E+3\nc = -3.0e0\nd = 0.0e-10\n")
+    return float_at(&doc, "a", 6.626e-34) && float_at(&doc, "b", 1500.0) && float_at(&doc, "c", -3.0) && float_at(&doc, "d", 0.0)
+}
+
+fn test_float_underscores() -> bool {
+    let doc = load("a = 224_617.445_991_228\nb = 1_000.0\nc = 1_0e1_0\nd = 3.1_4e-0_2\n")
+    return float_at(&doc, "a", 224617.445991228) && float_at(&doc, "b", 1000.0) && float_at(&doc, "c", 1.0e11) &&
+        float_at(&doc, "d", 0.0314)
+}
+
+fn test_float_infinity() -> bool {
+    let doc = load("a = inf\nb = +inf\nc = -inf\n")
+    let inf = 1.0 / 0.0
+    return float_at(&doc, "a", inf) && float_at(&doc, "b", inf) && float_at(&doc, "c", -inf) &&
+        writes(&doc, "a = inf\nb = inf\nc = -inf\n")
+}
+
+fn test_float_nan() -> bool {
+    let doc = load("a = nan\nb = +nan\nc = -nan\n")
+    var ok = kind_at(&doc, "a", Kind::Float) && kind_at(&doc, "b", Kind::Float) && kind_at(&doc, "c", Kind::Float)
+    for i in 0..3 {
+        match slate::as_f64(&doc, slate::table_value_at(&doc, 0, i)) {
+            Some(v) => { ok = ok && v != v }
+            None => { ok = false }
+        }
+    }
+    return ok && writes(&doc, "a = nan\nb = nan\nc = nan\n")
+}
+
+fn test_float_zero_signs() -> bool {
+    let doc = load("a = 0.0\nb = -0.0\nc = +0.0\nd = -0e0\n")
+    var ok = float_at(&doc, "a", 0.0) && float_at(&doc, "b", 0.0) && float_at(&doc, "c", 0.0)
+    match slate::as_f64(&doc, slate::get(&doc, 0, "b")) {
+        Some(v) => { ok = ok && 1.0 / v < 0.0 }
+        None => { ok = false }
+    }
+    match slate::as_f64(&doc, slate::get(&doc, 0, "a")) {
+        Some(v) => { ok = ok && 1.0 / v > 0.0 }
+        None => { ok = false }
+    }
+    return ok && writes(&doc, "a = 0.0\nb = -0.0\nc = 0.0\nd = -0.0\n")
+}
+
+// Correct rounding: each text is the nearest double to itself, so the
+// shortest text that reads back is the text.
+fn test_float_exact_round_trip_text() -> bool {
+    let text = "a = 0.1\nb = 3.141592653589793\nc = 1.7976931348623157e+308\nd = 5e-324\ne = 2.2250738585072014e-308\nf = 0.30000000000000004\ng = 9007199254740993.0\nh = 1e+21\ni = 123456789.125\n"
+    let doc = load(&text)
+    return float_at(&doc, "a", 0.1) && float_at(&doc, "f", 0.1 + 0.2) && float_at(&doc, "g", 9007199254740992.0) &&
+        writes(&doc, "a = 0.1\nb = 3.141592653589793\nc = 1.7976931348623157e+308\nd = 5e-324\ne = 2.2250738585072014e-308\nf = 0.30000000000000004\ng = 9007199254740992.0\nh = 1e+21\ni = 123456789.125\n")
+}
+
+fn test_float_long_digits() -> bool {
+    let doc = load("a = 0.1000000000000000055511151231257827021181583404541015625\nb = 1.00000000000000011102230246251565404236316680908203125\nc = 1.00000000000000011102230246251565404236316680908203126\nd = 100000000000000000000000000000000000000000000000000000000000000000000.0\n")
+    return float_at(&doc, "a", 0.1) && float_at(&doc, "b", 1.0) && float_at(&doc, "c", 1.0000000000000002) && float_at(&doc, "d", 1.0e68)
+}
+
+fn test_float_underflow_is_zero() -> bool {
+    let doc = load("a = 1e-400\nb = -1e-400\nc = 4.9e-324\nd = 2e-324\n")
+    return float_at(&doc, "a", 0.0) && float_at(&doc, "b", 0.0) && float_at(&doc, "c", 5.0e-324) && float_at(&doc, "d", 0.0)
+}
+
+fn test_invalid_float_out_of_range() -> bool {
+    return bad("a = 1e400\n", ErrorKind::FloatOutOfRange, 1) && bad("a = -1e400\n", ErrorKind::FloatOutOfRange, 1) &&
+        bad("\na = 1.8e308\n", ErrorKind::FloatOutOfRange, 2) && bad("a = 1_0.0e9_99\n", ErrorKind::FloatOutOfRange, 1)
+}
+
+fn test_invalid_float_dot() -> bool {
+    return bad("a = .5\n", ErrorKind::InvalidValue, 1) && bad("a = 5.\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1.e5\n", ErrorKind::InvalidNumber, 1) && bad("a = 1.2.3\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = -.5\n", ErrorKind::InvalidValue, 1) && bad("a = +.5\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = 1..2\n", ErrorKind::InvalidNumber, 1) && bad("a = .\n", ErrorKind::InvalidValue, 1)
+}
+
+fn test_invalid_float_exponent() -> bool {
+    return bad("a = 1e\n", ErrorKind::InvalidNumber, 1) && bad("a = 1e+\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1.5e\n", ErrorKind::InvalidNumber, 1) && bad("a = 1ee2\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1e2e3\n", ErrorKind::InvalidNumber, 1) && bad("a = 1e2.5\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1e+-2\n", ErrorKind::InvalidNumber, 1) && bad("a = e5\n", ErrorKind::InvalidValue, 1)
+}
+
+fn test_invalid_float_underscores() -> bool {
+    return bad("a = 1._5\n", ErrorKind::InvalidNumber, 1) && bad("a = 1_.5\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1.5_\n", ErrorKind::InvalidNumber, 1) && bad("a = 1e_5\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1_e5\n", ErrorKind::InvalidNumber, 1) && bad("a = 1.5__0\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = 1e5_\n", ErrorKind::InvalidNumber, 1)
+}
+
+fn test_invalid_float_leading_zero() -> bool {
+    return bad("a = 01.5\n", ErrorKind::InvalidNumber, 1) && bad("a = 00.5\n", ErrorKind::InvalidNumber, 1) &&
+        bad("a = -01.5\n", ErrorKind::InvalidNumber, 1) && bad("a = 01e5\n", ErrorKind::InvalidNumber, 1)
+}
+
+fn test_invalid_float_special_spelling() -> bool {
+    return bad("a = Inf\n", ErrorKind::InvalidValue, 1) && bad("a = NaN\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = INF\n", ErrorKind::InvalidValue, 1) && bad("a = infinity\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = inf1\n", ErrorKind::InvalidValue, 1) && bad("a = nan_\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = ++inf\n", ErrorKind::InvalidValue, 1) && bad("a = 0x1.8\n", ErrorKind::InvalidNumber, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Booleans
+// ---------------------------------------------------------------------------
+
+fn test_bool_values() -> bool {
+    let doc = load("t = true\nf = false\na = [true, false]\n")
+    return bool_at(&doc, "t", true) && bool_at(&doc, "f", false) && kind_at(&doc, "t", Kind::Boolean) &&
+        bool_at(&doc, "a.0", true) && bool_at(&doc, "a.1", false) && writes(&doc, "t = true\nf = false\na = [true, false]\n")
+}
+
+fn test_bool_is_not_other_types() -> bool {
+    let doc = load("t = true\n")
+    let t = slate::get(&doc, 0, "t")
+    var ok = true
+    match slate::as_i64(&doc, t) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match slate::as_f64(&doc, t) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    return ok
+}
+
+fn test_invalid_bool_case() -> bool {
+    return bad("a = True\n", ErrorKind::InvalidValue, 1) && bad("a = TRUE\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = False\n", ErrorKind::InvalidValue, 1) && bad("a = FALSE\n", ErrorKind::InvalidValue, 1)
+}
+
+fn test_invalid_bool_spelling() -> bool {
+    return bad("a = t\n", ErrorKind::InvalidValue, 1) && bad("a = tru\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = truee\n", ErrorKind::InvalidValue, 1) && bad("a = falsey\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = f\n", ErrorKind::InvalidValue, 1) && bad("a = yes\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = true_\n", ErrorKind::InvalidValue, 1) && bad("a = truefalse\n", ErrorKind::InvalidValue, 1)
+}
+
+fn test_invalid_bool_signs_and_extra() -> bool {
+    return bad("a = +true\n", ErrorKind::InvalidValue, 1) && bad("a = -false\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = true false\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = true=\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = .true\n", ErrorKind::InvalidValue, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Dates and times
+// ---------------------------------------------------------------------------
+
+fn test_datetime_offset() -> bool {
+    let base = date_time(1979, 5, 27, 7, 32, 0, 0)
+    let late = date_time(1979, 5, 27, 0, 32, 0, 0)
+    var frac = late
+    frac.nanosecond = 999999000
+    return dv("v = 1979-05-27T07:32:00Z", with_offset(base, 0)) && dv("v = 1979-05-27T00:32:00-07:00", with_offset(late, -420)) &&
+        dv("v = 1979-05-27T00:32:00.999999-07:00", with_offset(frac, -420)) &&
+        dv("v = 1979-05-27T07:32:00+05:30", with_offset(base, 330)) && dv("v = 1979-05-27T07:32:00+00:00", with_offset(base, 0)) &&
+        dv("v = 1979-05-27T07:32:00-00:00", with_offset(base, 0)) && dv("v = 1979-05-27T07:32:00+23:59", with_offset(base, 1439)) &&
+        dv("v = 1979-05-27T07:32:00-23:59", with_offset(base, -1439))
+}
+
+fn test_datetime_space_and_lowercase() -> bool {
+    let base = date_time(1979, 5, 27, 7, 32, 0, 0)
+    return dv("v = 1979-05-27 07:32:00Z", with_offset(base, 0)) && dv("v = 1979-05-27t07:32:00z", with_offset(base, 0)) &&
+        dv("v = 1979-05-27 07:32:00", base) && dv("v = 1979-05-27 07:32:00 # comment", base) &&
+        dv("v = 1979-05-27 07:32:00-07:00\n", with_offset(base, -420))
+}
+
+fn test_datetime_kinds() -> bool {
+    let doc = load("a = 1979-05-27T07:32:00Z\nb = 1979-05-27T07:32:00\nc = 1979-05-27\nd = 07:32:00\n")
+    return kind_at(&doc, "a", Kind::OffsetDateTime) && kind_at(&doc, "b", Kind::LocalDateTime) &&
+        kind_at(&doc, "c", Kind::LocalDate) && kind_at(&doc, "d", Kind::LocalTime) &&
+        writes(&doc, "a = 1979-05-27T07:32:00Z\nb = 1979-05-27T07:32:00\nc = 1979-05-27\nd = 07:32:00\n")
+}
+
+fn test_datetime_local() -> bool {
+    return dv("v = 1979-05-27T07:32:00", date_time(1979, 5, 27, 7, 32, 0, 0)) &&
+        dv("v = 1979-05-27T00:32:00.999999", date_time(1979, 5, 27, 0, 32, 0, 999999000)) &&
+        dv("v = 2000-01-01T00:00:00", date_time(2000, 1, 1, 0, 0, 0, 0)) &&
+        dv("v = 9999-12-31T23:59:59.999999999", date_time(9999, 12, 31, 23, 59, 59, 999999999))
+}
+
+fn test_datetime_local_date() -> bool {
+    return dv("v = 1979-05-27", date(1979, 5, 27)) && dv("v = 0000-01-01", date(0, 1, 1)) && dv("v = 9999-12-31", date(9999, 12, 31)) &&
+        dv("v = 2024-01-31\n", date(2024, 1, 31)) && dv("v = 2024-04-30 ", date(2024, 4, 30))
+}
+
+fn test_datetime_local_time() -> bool {
+    return dv("v = 07:32:00", time(7, 32, 0, 0)) && dv("v = 00:32:00.999999", time(0, 32, 0, 999999000)) &&
+        dv("v = 00:00:00", time(0, 0, 0, 0)) && dv("v = 23:59:59", time(23, 59, 59, 0)) && dv("v = 12:00:00.5", time(12, 0, 0, 500000000))
+}
+
+fn test_datetime_fraction() -> bool {
+    return dv("v = 07:32:00.1", time(7, 32, 0, 100000000)) && dv("v = 07:32:00.123456789", time(7, 32, 0, 123456789)) &&
+        dv("v = 07:32:00.1234567899", time(7, 32, 0, 123456789)) && dv("v = 07:32:00.000000000999", time(7, 32, 0, 0)) &&
+        dv("v = 07:32:00.000000001", time(7, 32, 0, 1)) && dv("v = 07:32:00.0", time(7, 32, 0, 0))
+}
+
+fn test_datetime_fraction_is_written_trimmed() -> bool {
+    let doc = load("a = 07:32:00.500\nb = 07:32:00.000001\nc = 1979-05-27T07:32:00.120+01:00\nd = 07:32:00.000000001\ne = 07:32:00.0\n")
+    return writes(&doc, "a = 07:32:00.5\nb = 07:32:00.000001\nc = 1979-05-27T07:32:00.12+01:00\nd = 07:32:00.000000001\ne = 07:32:00\n")
+}
+
+fn test_datetime_leap_years() -> bool {
+    return dv("v = 2000-02-29", date(2000, 2, 29)) && dv("v = 2024-02-29", date(2024, 2, 29)) &&
+        dv("v = 1600-02-29T00:00:00Z", with_offset(date_time(1600, 2, 29, 0, 0, 0, 0), 0)) &&
+        bad("v = 1900-02-29\n", ErrorKind::InvalidDateTime, 1) && bad("v = 2100-02-29\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 2023-02-29\n", ErrorKind::InvalidDateTime, 1) && bad("v = 2023-02-29T00:00:00Z\n", ErrorKind::InvalidDateTime, 1)
+}
+
+fn test_datetime_leap_second() -> bool {
+    return dv("v = 23:59:60", time(23, 59, 60, 0)) &&
+        dv("v = 2016-12-31T23:59:60Z", with_offset(date_time(2016, 12, 31, 23, 59, 60, 0), 0)) &&
+        dv("v = 1990-12-31T15:59:60-08:00", with_offset(date_time(1990, 12, 31, 15, 59, 60, 0), -480)) &&
+        bad("v = 23:58:60\n", ErrorKind::InvalidDateTime, 1) && bad("v = 23:59:61\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 2016-12-31T23:00:60Z\n", ErrorKind::InvalidDateTime, 1)
+}
+
+fn test_datetime_in_arrays_and_tables() -> bool {
+    let doc = load("a = [1979-05-27, 07:32:00, 1979-05-27 07:32:00, 1979-05-27T07:32:00Z]\nt = {d = 1979-05-27 , x = 1}\n")
+    return kind_at(&doc, "a.0", Kind::LocalDate) && kind_at(&doc, "a.1", Kind::LocalTime) && kind_at(&doc, "a.2", Kind::LocalDateTime) &&
+        kind_at(&doc, "a.3", Kind::OffsetDateTime) && dt_at(&doc, "t.d", date(1979, 5, 27)) && int_at(&doc, "t.x", 1)
+}
+
+fn test_invalid_datetime_month_and_day() -> bool {
+    return bad("v = 1979-13-01\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-00-10\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-01-32\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-01-00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 2021-02-30\n", ErrorKind::InvalidDateTime, 1) && bad("v = 2021-04-31\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 2021-06-31\n", ErrorKind::InvalidDateTime, 1) && bad("v = 2021-09-31\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("\n\nv = 2021-11-31T00:00:00\n", ErrorKind::InvalidDateTime, 3)
+}
+
+fn test_invalid_datetime_time_fields() -> bool {
+    return bad("v = 24:00:00\n", ErrorKind::InvalidDateTime, 1) && bad("v = 00:60:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 00:00:61\n", ErrorKind::InvalidDateTime, 1) && bad("v = 2006-01-01T24:00:00-00:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 2006-01-01T00:60:00-00:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 2006-01-01T00:00:61-00:00\n", ErrorKind::InvalidDateTime, 1)
+}
+
+fn test_invalid_datetime_short_fields() -> bool {
+    return bad("v = 1979-5-27\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-7\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 7:32:00\n", ErrorKind::InvalidDateTime, 1) && bad("v = 07:2:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 07:32:0\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27T7:32:00Z\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-277\n", ErrorKind::InvalidDateTime, 1)
+}
+
+fn test_invalid_datetime_no_seconds() -> bool {
+    return bad("v = 07:32\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27T07:32\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32Z\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27 07:32\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07\n", ErrorKind::InvalidDateTime, 1)
+}
+
+fn test_invalid_datetime_separators() -> bool {
+    return bad("v = 1979-05-27T\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27x07:32:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27_07:32:00\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27  07:32:00\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("v = 1979/05/27\n", ErrorKind::UnexpectedCharacter, 1) && bad("v = 07.32.00\n", ErrorKind::InvalidNumber, 1) &&
+        bad("v = 1979-05-27T07-32-00\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27 7\n", ErrorKind::InvalidDateTime, 1)
+}
+
+fn test_invalid_datetime_fraction() -> bool {
+    return bad("v = 07:32:00.\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27T07:32:00.Z\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 07:32:00.1.2\n", ErrorKind::InvalidDateTime, 1) && bad("v = 07:32:00.x\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 07:32:00,5\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_invalid_datetime_offset() -> bool {
+    return bad("v = 1979-05-27T07:32:00+24:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32:00+00:60\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32:00+07\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32:00+0700\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32:00+7:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32:00ZZ\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32:00Z+01:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27T07:32:00 Z\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("v = 1979-05-27T07:32:00+\n", ErrorKind::InvalidDateTime, 1)
+}
+
+fn test_invalid_datetime_offset_without_date() -> bool {
+    return bad("v = 07:32:00Z\n", ErrorKind::InvalidDateTime, 1) && bad("v = 07:32:00+01:00\n", ErrorKind::InvalidDateTime, 1) &&
+        bad("v = 1979-05-27Z\n", ErrorKind::InvalidDateTime, 1) && bad("v = 1979-05-27+01:00\n", ErrorKind::InvalidDateTime, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Arrays
+// ---------------------------------------------------------------------------
+
+fn test_array_empty() -> bool {
+    let doc = load("a = []\nb = [ ]\nc = [\n]\nd = [ # c\n ]\n")
+    return kind_at(&doc, "a", Kind::Array) && slate::array_len(&doc, slate::get(&doc, 0, "a")) == 0 &&
+        slate::array_len(&doc, slate::get(&doc, 0, "b")) == 0 && slate::array_len(&doc, slate::get(&doc, 0, "c")) == 0 &&
+        slate::array_len(&doc, slate::get(&doc, 0, "d")) == 0 && writes(&doc, "a = []\nb = []\nc = []\nd = []\n")
+}
+
+fn test_array_integers() -> bool {
+    let doc = load("a = [1, 2, 3]\nb = [ 1 , 2 ]\nc = [1,2,3,4]\n")
+    let a = slate::get(&doc, 0, "a")
+    return slate::array_len(&doc, a) == 3 && int_at(&doc, "a.0", 1) && int_at(&doc, "a.2", 3) && int_at(&doc, "b.1", 2) &&
+        slate::array_len(&doc, slate::get(&doc, 0, "c")) == 4 && slate::array_at(&doc, a, 3) == -1 &&
+        slate::array_at(&doc, a, -1) == -1 && slate::array_at(&doc, 0, 0) == -1 && slate::array_at(&doc, -1, 0) == -1 &&
+        writes(&doc, "a = [1, 2, 3]\nb = [1, 2]\nc = [1, 2, 3, 4]\n")
+}
+
+fn test_array_strings() -> bool {
+    let doc = load("a = [\"red\", \"yellow\", \"green\"]\nb = [\"all\", 'strings', \"\"\"are the same\"\"\", '''type''']\nc = [\"a,b\", 'c]', \"[d\", \"#e\"]\n")
+    return str_at(&doc, "a.1", "yellow") && str_at(&doc, "b.2", "are the same") && str_at(&doc, "b.3", "type") &&
+        str_at(&doc, "c.0", "a,b") && str_at(&doc, "c.1", "c]") && str_at(&doc, "c.2", "[d") && str_at(&doc, "c.3", "#e")
+}
+
+fn test_array_nested() -> bool {
+    let doc = load("a = [[1, 2], [3, 4, 5]]\nb = [[1, 2], [\"a\", \"b\", \"c\"]]\nc = [[], [[]], [[], []]]\n")
+    return int_at(&doc, "a.1.2", 5) && str_at(&doc, "b.1.0", "a") && slate::array_len(&doc, slate::get_path(&doc, "c.2")) == 2 &&
+        slate::array_len(&doc, slate::get_path(&doc, "c.1.0")) == 0 && writes(&doc, "a = [[1, 2], [3, 4, 5]]\nb = [[1, 2], [\"a\", \"b\", \"c\"]]\nc = [[], [[]], [[], []]]\n")
+}
+
+fn test_array_mixed_types() -> bool {
+    let doc = load("a = [0.1, 0.2, 0.5, 1, 2, 5]\nb = [1, \"two\", 3.0, true, 1979-05-27, [1], {x = 1}]\n")
+    return kind_at(&doc, "a.0", Kind::Float) && kind_at(&doc, "a.3", Kind::Integer) && kind_at(&doc, "b.1", Kind::String) &&
+        kind_at(&doc, "b.3", Kind::Boolean) && kind_at(&doc, "b.4", Kind::LocalDate) && kind_at(&doc, "b.5", Kind::Array) &&
+        kind_at(&doc, "b.6", Kind::Table) && int_at(&doc, "b.6.x", 1) &&
+        writes(&doc, "a = [0.1, 0.2, 0.5, 1, 2, 5]\nb = [1, \"two\", 3.0, true, 1979-05-27, [1], {x = 1}]\n")
+}
+
+fn test_array_trailing_comma() -> bool {
+    let doc = load("a = [1, 2,]\nb = [\n  1,\n  2, # last\n]\nc = [1 , ]\n")
+    return slate::array_len(&doc, slate::get(&doc, 0, "a")) == 2 && slate::array_len(&doc, slate::get(&doc, 0, "b")) == 2 &&
+        slate::array_len(&doc, slate::get(&doc, 0, "c")) == 1
+}
+
+fn test_array_multiline() -> bool {
+    let doc = load("a = [\n  1, 2, 3\n]\nb = [\n\n  1\n\n  ,\n\n  2\n\n]\nc = [1,\r\n 2,\r\n]\r\n")
+    return slate::array_len(&doc, slate::get(&doc, 0, "a")) == 3 && int_at(&doc, "b.1", 2) && int_at(&doc, "c.1", 2)
+}
+
+fn test_array_comments_inside() -> bool {
+    let doc = load("a = [ # start\n  1, # one\n  # alone\n  2 # two\n  , 3\n  # end\n] # after\n")
+    return slate::array_len(&doc, slate::get(&doc, 0, "a")) == 3 && int_at(&doc, "a.2", 3)
+}
+
+fn test_array_of_inline_tables() -> bool {
+    let doc = load("points = [ { x = 1, y = 2, z = 3 },\n           { x = 7, y = 8, z = 9 },\n           { x = 2, y = 4, z = 8 } ]\n")
+    return int_at(&doc, "points.1.y", 8) && int_at(&doc, "points.2.z", 8) && slate::array_len(&doc, slate::get(&doc, 0, "points")) == 3
+}
+
+fn test_array_other_scalars() -> bool {
+    let doc = load("a = [inf, -inf, 1e3, -0.5]\nb = [true, false]\nc = [0x10, 0o10, 0b10, -1_0]\n")
+    return float_at(&doc, "a.2", 1000.0) && bool_at(&doc, "b.1", false) && int_at(&doc, "c.0", 16) && int_at(&doc, "c.1", 8) &&
+        int_at(&doc, "c.2", 2) && int_at(&doc, "c.3", -10)
+}
+
+fn test_invalid_array_unclosed() -> bool {
+    return bad("a = [1, 2\n", ErrorKind::UnexpectedEnd, 2) && bad("a = [", ErrorKind::UnexpectedEnd, 1) &&
+        bad("a = [1,", ErrorKind::UnexpectedEnd, 1) && bad("a = [1, # c\n", ErrorKind::UnexpectedEnd, 2) &&
+        bad("a = [[1, 2]\n", ErrorKind::UnexpectedEnd, 2) && bad("a = [1\nb = 2\n", ErrorKind::UnexpectedCharacter, 2)
+}
+
+fn test_invalid_array_commas() -> bool {
+    return bad("a = [,]\n", ErrorKind::InvalidValue, 1) && bad("a = [1,,2]\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = [,1]\n", ErrorKind::InvalidValue, 1) && bad("a = [1,,]\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = [1 2]\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = [\"a\" \"b\"]\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = [1\n2]\n", ErrorKind::UnexpectedCharacter, 2) && bad("a = [[1] [2]]\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_invalid_array_text_after() -> bool {
+    return bad("a = [1]]\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = [1] 2\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = [1]x\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = ]\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = [1}\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_invalid_array_bad_element() -> bool {
+    return bad("a = [1, x]\n", ErrorKind::InvalidValue, 1) && bad("a = [\n1,\n01]\n", ErrorKind::InvalidNumber, 3) &&
+        bad("a = [\"x]\n", ErrorKind::UnterminatedString, 1) && bad("a = [1, b = 2]\n", ErrorKind::InvalidValue, 1) &&
+        bad("a = [1979-13-01]\n", ErrorKind::InvalidDateTime, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Inline tables
+// ---------------------------------------------------------------------------
+
+fn test_inline_table_empty() -> bool {
+    let doc = load("a = {}\nb = { }\nc = {\t}\n")
+    return kind_at(&doc, "a", Kind::Table) && slate::table_len(&doc, slate::get(&doc, 0, "a")) == 0 &&
+        slate::table_len(&doc, slate::get(&doc, 0, "b")) == 0 && slate::table_len(&doc, slate::get(&doc, 0, "c")) == 0
+}
+
+fn test_inline_table_basic() -> bool {
+    let doc = load("name = { first = \"Tom\", last = \"Preston-Werner\" }\npoint = { x = 1, y = 2 }\nanimal = { type.name = \"pug\" }\n")
+    return str_at(&doc, "name.first", "Tom") && str_at(&doc, "name.last", "Preston-Werner") && int_at(&doc, "point.y", 2) &&
+        str_at(&doc, "animal.type.name", "pug")
+}
+
+fn test_inline_table_compact() -> bool {
+    let doc = load("a={x=1,y=2}\nb = {x=1 , y = \"s\"}\nc = {\"k k\"=1,'l'=2}\n")
+    let c = slate::get(&doc, 0, "c")
+    return int_at(&doc, "a.y", 2) && str_at(&doc, "b.y", "s") && slate::get(&doc, c, "k k") >= 0 && int_at(&doc, "c.l", 2)
+}
+
+fn test_inline_table_nested() -> bool {
+    let doc = load("a = { b = { c = { d = 1 } }, e = [1, {f = 2}], g = {} }\n")
+    return int_at(&doc, "a.b.c.d", 1) && int_at(&doc, "a.e.1.f", 2) && kind_at(&doc, "a.g", Kind::Table)
+}
+
+fn test_inline_table_dotted_keys() -> bool {
+    let doc = load("a = { b.c = 1, b.d = 2, e.f.g = 3 }\n")
+    return int_at(&doc, "a.b.c", 1) && int_at(&doc, "a.b.d", 2) && int_at(&doc, "a.e.f.g", 3) &&
+        slate::table_len(&doc, slate::get_path(&doc, "a.b")) == 2
+}
+
+fn test_inline_table_array_with_newlines() -> bool {
+    let doc = load("a = { b = [\n  1,\n  2, # c\n], c = \"\"\"x\ny\"\"\" }\n")
+    return int_at(&doc, "a.b.1", 2) && str_at(&doc, "a.c", "x\ny")
+}
+
+fn test_inline_table_all_value_types() -> bool {
+    let doc = load("t = { s = 'x', i = 1, f = 1.5, b = true, d = 1979-05-27, a = [], n = {} }\n")
+    return slate::table_len(&doc, slate::get(&doc, 0, "t")) == 7 && kind_at(&doc, "t.d", Kind::LocalDate) &&
+        writes(&doc, "[t]\ns = \"x\"\ni = 1\nf = 1.5\nb = true\nd = 1979-05-27\na = []\n\n[t.n]\n")
+}
+
+fn test_inline_table_in_section() -> bool {
+    let doc = load("[product]\ntype = { name = \"Nail\" }\ncount = 3\n[other]\ntype = { name = \"Screw\" }\n")
+    return str_at(&doc, "product.type.name", "Nail") && int_at(&doc, "product.count", 3) && str_at(&doc, "other.type.name", "Screw")
+}
+
+fn test_invalid_inline_table_trailing_comma() -> bool {
+    return bad("a = {x = 1,}\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = { x = 1 , }\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = {,}\n", ErrorKind::InvalidKey, 1) && bad("a = {x = 1,, y = 2}\n", ErrorKind::InvalidKey, 1) &&
+        bad("a = {, x = 1}\n", ErrorKind::InvalidKey, 1)
+}
+
+fn test_invalid_inline_table_newline() -> bool {
+    return bad("a = {\n}\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = {x = 1,\ny = 2}\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = {x = 1\n}\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = {x = 1\r\n, y = 2}\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = {x =\n1}\n", ErrorKind::InvalidValue, 1)
+}
+
+fn test_invalid_inline_table_unclosed() -> bool {
+    return bad("a = {x = 1", ErrorKind::UnexpectedEnd, 1) && bad("a = {", ErrorKind::UnexpectedEnd, 1) &&
+        bad("a = {x = 1,", ErrorKind::UnexpectedEnd, 1) && bad("a = {x", ErrorKind::UnexpectedEnd, 1) &&
+        bad("a = {x = ", ErrorKind::UnexpectedEnd, 1) && bad("a = {x = 1]\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_invalid_inline_table_syntax() -> bool {
+    return bad("a = {x = 1 y = 2}\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = {x}\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = {x = }\n", ErrorKind::InvalidValue, 1) && bad("a = {= 1}\n", ErrorKind::InvalidKey, 1) &&
+        bad("a = {x = 1 # c\n}\n", ErrorKind::UnexpectedCharacter, 1) && bad("a = {x = 1}}\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("a = {x: 1}\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+fn test_invalid_inline_table_duplicate_key() -> bool {
+    return bad("a = {x = 1, x = 2}\n", ErrorKind::DuplicateKey, 1) && bad("a = {b.c = 1, b.c = 2}\n", ErrorKind::DuplicateKey, 1) &&
+        bad("a = {b.c = 1, b = 2}\n", ErrorKind::DuplicateKey, 1) && bad("a = {b = 1, b.c = 2}\n", ErrorKind::NotATable, 1) &&
+        bad("a = {b = {c = 1}, b.d = 2}\n", ErrorKind::ImmutableTable, 1) && bad("a = {x = 1, \"x\" = 2}\n", ErrorKind::DuplicateKey, 1)
+}
+
+fn test_invalid_inline_table_extended_by_header() -> bool {
+    return bad("a = {x = 1}\n[a.b]\n", ErrorKind::ImmutableTable, 2) && bad("a = {}\n[a]\n", ErrorKind::DuplicateTable, 2) &&
+        bad("a = {b = {c = 1}}\n[a.b.d]\n", ErrorKind::ImmutableTable, 2) && bad("a = {}\n[[a]]\n", ErrorKind::DuplicateTable, 2) &&
+        bad("[t]\na = {x = 1}\n[t.a.b]\n", ErrorKind::ImmutableTable, 3) && bad("a = {}\n[[a.b]]\n", ErrorKind::ImmutableTable, 2)
+}
+
+fn test_invalid_inline_table_extended_by_dotted_key() -> bool {
+    return bad("a = {x = 1}\na.y = 2\n", ErrorKind::ImmutableTable, 2) && bad("a = {}\na.b.c = 2\n", ErrorKind::ImmutableTable, 2) &&
+        bad("[t]\na = {b = {}}\na.b.c = 1\n", ErrorKind::ImmutableTable, 3) && bad("a.b = {}\na.b.c = 1\n", ErrorKind::ImmutableTable, 2) &&
+        bad("a = [{x = 1}]\n[a.b]\n", ErrorKind::StaticArray, 2)
+}
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+fn test_table_basic() -> bool {
+    let doc = load("[table-1]\nkey1 = \"some string\"\nkey2 = 123\n\n[table-2]\nkey1 = \"another string\"\nkey2 = 456\n")
+    return str_at(&doc, "table-1.key1", "some string") && int_at(&doc, "table-1.key2", 123) &&
+        str_at(&doc, "table-2.key1", "another string") && int_at(&doc, "table-2.key2", 456) && slate::table_len(&doc, 0) == 2
+}
+
+fn test_table_empty() -> bool {
+    let doc = load("[a]\n[b]\n\n[c]")
+    return slate::table_len(&doc, 0) == 3 && slate::table_len(&doc, slate::get(&doc, 0, "b")) == 0 &&
+        kind_at(&doc, "c", Kind::Table) && writes(&doc, "[a]\n\n[b]\n\n[c]\n")
+}
+
+fn test_table_root_keys_before_tables() -> bool {
+    let doc = load("x = 1\n[a]\ny = 2\n")
+    return int_at(&doc, "x", 1) && int_at(&doc, "a.y", 2) && slate::get_path(&doc, "a.x") == -1 && slate::get_path(&doc, "y") == -1
+}
+
+fn test_table_dotted_header() -> bool {
+    let doc = load("[a.b.c]\nx = 1\n[d.e]\n")
+    return int_at(&doc, "a.b.c.x", 1) && kind_at(&doc, "a", Kind::Table) && kind_at(&doc, "a.b", Kind::Table) &&
+        kind_at(&doc, "d.e", Kind::Table) && writes(&doc, "[a.b.c]\nx = 1\n\n[d.e]\n")
+}
+
+fn test_table_header_whitespace() -> bool {
+    let doc = load("[ a . b ]\nx = 1\n[\tc\t]\ny = 2\n  [d]  \nz = 3\n")
+    return int_at(&doc, "a.b.x", 1) && int_at(&doc, "c.y", 2) && int_at(&doc, "d.z", 3)
+}
+
+fn test_table_quoted_names() -> bool {
+    let doc = load("[dog.\"tater.man\"]\ntype.name = \"pug\"\n[\"a b\".'c d']\nx = 1\n[ g .  h  . i ]\n[ j . \"\xca\x9e\" . 'l' ]\n")
+    let dog = slate::get(&doc, 0, "dog")
+    let tater = slate::get(&doc, dog, "tater.man")
+    let ab = slate::get(&doc, 0, "a b")
+    return tater >= 0 && str_is(&doc, slate::get_path_from(&doc, tater, "type.name"), "pug") &&
+        slate::get(&doc, slate::get(&doc, ab, "c d"), "x") >= 0 && kind_at(&doc, "g.h.i", Kind::Table) &&
+        kind_at(&doc, "j.\xca\x9e.l", Kind::Table) &&
+        writes(&doc, "[dog.\"tater.man\".type]\nname = \"pug\"\n\n[\"a b\".\"c d\"]\nx = 1\n\n[g.h.i]\n\n[j.\"\xca\x9e\".l]\n")
+}
+
+fn test_table_super_table_defined_later() -> bool {
+    let doc = load("# [x] you\n# [x.y] don't\n# [x.y.z] need these\n[x.y.z.w] # for this to work\n\n[x] # defining a super-table afterward is ok\na = 1\n")
+    return kind_at(&doc, "x.y.z.w", Kind::Table) && int_at(&doc, "x.a", 1)
+}
+
+fn test_table_sub_table_after_parent() -> bool {
+    let doc = load("[a]\nx = 1\n[a.b]\ny = 2\n[a.b.c]\nz = 3\n[a.d]\nw = 4\n")
+    return int_at(&doc, "a.x", 1) && int_at(&doc, "a.b.y", 2) && int_at(&doc, "a.b.c.z", 3) && int_at(&doc, "a.d.w", 4)
+}
+
+fn test_table_out_of_order() -> bool {
+    let doc = load("[fruit.apple]\n[animal]\n[fruit.orange]\n")
+    return kind_at(&doc, "fruit.apple", Kind::Table) && kind_at(&doc, "fruit.orange", Kind::Table) && key_at(&doc, 0, 0, "fruit") &&
+        key_at(&doc, 0, 1, "animal")
+}
+
+fn test_table_dotted_keys_in_section() -> bool {
+    let doc = load("[fruit]\napple.color = \"red\"\napple.taste.sweet = true\n\n[fruit.apple.texture]  # you can add sub-tables\nsmooth = true\n")
+    return str_at(&doc, "fruit.apple.color", "red") && bool_at(&doc, "fruit.apple.taste.sweet", true) &&
+        bool_at(&doc, "fruit.apple.texture.smooth", true)
+}
+
+fn test_table_same_names_in_different_tables() -> bool {
+    let doc = load("[a]\nb.c = 1\n[d]\nb.c = 2\n[a.e]\nb.c = 3\n")
+    return int_at(&doc, "a.b.c", 1) && int_at(&doc, "d.b.c", 2) && int_at(&doc, "a.e.b.c", 3)
+}
+
+fn test_table_dotted_key_into_implicit_parent() -> bool {
+    let doc = load("[a.b.c]\nz = 9\n[a]\nb.d = 1\nb.e.f = 2\n")
+    return int_at(&doc, "a.b.c.z", 9) && int_at(&doc, "a.b.d", 1) && int_at(&doc, "a.b.e.f", 2) &&
+        bad("[a.b.c]\n[a]\nb.d = 1\n[a.b]\n", ErrorKind::DuplicateTable, 4)
+}
+
+fn test_table_names_like_values() -> bool {
+    let doc = load("[true]\n[1979-05-27]\n[1.5]\n[\"\"]\nx = 1\n")
+    return kind_at(&doc, "true", Kind::Table) && kind_at(&doc, "1979-05-27", Kind::Table) && kind_at(&doc, "1.5", Kind::Table) &&
+        slate::get(&doc, slate::get(&doc, 0, ""), "x") >= 0
+}
+
+fn test_invalid_table_duplicate() -> bool {
+    return bad("[a]\n[a]\n", ErrorKind::DuplicateTable, 2) && bad("[a]\nb = 1\n\n[a]\nc = 2\n", ErrorKind::DuplicateTable, 4) &&
+        bad("[a]\n[b]\n[a]\n", ErrorKind::DuplicateTable, 3) && bad("[a.b]\n[a]\n[a.b]\n", ErrorKind::DuplicateTable, 3) &&
+        bad("[a]\n[\"a\"]\n", ErrorKind::DuplicateTable, 2) && bad("[a.b]\n[a . 'b']\n", ErrorKind::DuplicateTable, 2)
+}
+
+fn test_invalid_table_over_value() -> bool {
+    return bad("[a]\nb = 1\n[a.b]\n", ErrorKind::DuplicateKey, 3) && bad("a = 1\n[a]\n", ErrorKind::DuplicateKey, 2) &&
+        bad("a = 1\n[a.b]\n", ErrorKind::NotATable, 2) && bad("[a]\nb = \"s\"\n[a.b.c]\n", ErrorKind::NotATable, 3) &&
+        bad("a = [1]\n[a]\n", ErrorKind::StaticArray, 2)
+}
+
+fn test_invalid_table_over_dotted_key_table() -> bool {
+    return bad("[fruit]\napple.color = \"red\"\napple.taste.sweet = true\n[fruit.apple]\n", ErrorKind::DuplicateTable, 4) &&
+        bad("[fruit]\napple.color = \"red\"\napple.taste.sweet = true\n[fruit.apple.taste]\n", ErrorKind::DuplicateTable, 4) &&
+        bad("a.b = 1\n[a]\n", ErrorKind::DuplicateTable, 2) && bad("[t]\na.b.c = 1\n[t.a.b]\n", ErrorKind::DuplicateTable, 3)
+}
+
+fn test_invalid_table_append_with_dotted_keys() -> bool {
+    return bad("[a.b.c]\n  z = 9\n[a]\n  b.c.t = \"no\"\n", ErrorKind::DuplicateTable, 4) &&
+        bad("[a.b.c.d]\n  z = 9\n[a]\n  b.c.d.k.t = \"no\"\n", ErrorKind::DuplicateTable, 4) &&
+        bad("[a]\n[b]\nx.y = 1\n[b.x]\n", ErrorKind::DuplicateTable, 4) && bad("[a.b]\n[a]\nb.x = 1\n", ErrorKind::DuplicateTable, 3)
+}
+
+fn test_invalid_table_empty_name() -> bool {
+    return bad("[]\n", ErrorKind::InvalidKey, 1) && bad("[ ]\n", ErrorKind::InvalidKey, 1) && bad("[a.]\n", ErrorKind::InvalidKey, 1) &&
+        bad("[.a]\n", ErrorKind::InvalidKey, 1) && bad("[a..b]\n", ErrorKind::InvalidKey, 1) && bad("x = 1\n[.]\n", ErrorKind::InvalidKey, 2)
+}
+
+fn test_invalid_table_unclosed() -> bool {
+    return bad("[a", ErrorKind::UnexpectedEnd, 1) && bad("[a\n", ErrorKind::UnexpectedCharacter, 1) && bad("[", ErrorKind::UnexpectedEnd, 1) &&
+        bad("[a.b\nc]\n", ErrorKind::UnexpectedCharacter, 1) && bad("[a\n]\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("[a = 1\n", ErrorKind::UnexpectedCharacter, 1) && bad("[\"a]\n", ErrorKind::UnterminatedString, 1)
+}
+
+fn test_invalid_table_text_after_header() -> bool {
+    return bad("[a] b = 1\n", ErrorKind::UnexpectedCharacter, 1) && bad("[a]]\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("[a] [b]\n", ErrorKind::UnexpectedCharacter, 1) && bad("x = 1\n[a]x\n", ErrorKind::UnexpectedCharacter, 2)
+}
+
+fn test_invalid_table_name_characters() -> bool {
+    return bad("[a b]\n", ErrorKind::UnexpectedCharacter, 1) && bad("[a\"b\"]\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("[a[b]]\n", ErrorKind::UnexpectedCharacter, 1) && bad("[ [a] ]\n", ErrorKind::InvalidKey, 1) &&
+        bad("[a#b]\n", ErrorKind::UnexpectedCharacter, 1) && bad("[\xc3\xa9]\n", ErrorKind::InvalidKey, 1) &&
+        bad("[\"\"\"a\"\"\"]\n", ErrorKind::InvalidKey, 1) && bad("[a,b]\n", ErrorKind::UnexpectedCharacter, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Arrays of tables
+// ---------------------------------------------------------------------------
+
+fn test_array_of_tables_basic() -> bool {
+    let doc = load("[[products]]\nname = \"Hammer\"\nsku = 738594937\n\n[[products]]  # empty table within the array\n\n[[products]]\nname = \"Nail\"\nsku = 284758393\n\ncolor = \"gray\"\n")
+    let products = slate::get(&doc, 0, "products")
+    return kind_at(&doc, "products", Kind::Array) && slate::array_len(&doc, products) == 3 && str_at(&doc, "products.0.name", "Hammer") &&
+        int_at(&doc, "products.0.sku", 738594937) && slate::table_len(&doc, slate::array_at(&doc, products, 1)) == 0 &&
+        str_at(&doc, "products.2.color", "gray") &&
+        writes(&doc, "[[products]]\nname = \"Hammer\"\nsku = 738594937\n\n[[products]]\n\n[[products]]\nname = \"Nail\"\nsku = 284758393\ncolor = \"gray\"\n")
+}
+
+fn test_array_of_tables_nested() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "[[fruits]]")
+    ln(&mut t, "name = \"apple\"")
+    ln(&mut t, "")
+    ln(&mut t, "[fruits.physical]  # subtable")
+    ln(&mut t, "color = \"red\"")
+    ln(&mut t, "shape = \"round\"")
+    ln(&mut t, "")
+    ln(&mut t, "[[fruits.varieties]]  # nested array of tables")
+    ln(&mut t, "name = \"red delicious\"")
+    ln(&mut t, "")
+    ln(&mut t, "[[fruits.varieties]]")
+    ln(&mut t, "name = \"granny smith\"")
+    ln(&mut t, "")
+    ln(&mut t, "")
+    ln(&mut t, "[[fruits]]")
+    ln(&mut t, "name = \"banana\"")
+    ln(&mut t, "")
+    ln(&mut t, "[[fruits.varieties]]")
+    ln(&mut t, "name = \"plantain\"")
+    let doc = load_bytes(&t)
+    return slate::array_len(&doc, slate::get(&doc, 0, "fruits")) == 2 && str_at(&doc, "fruits.0.name", "apple") &&
+        str_at(&doc, "fruits.0.physical.color", "red") && str_at(&doc, "fruits.0.varieties.1.name", "granny smith") &&
+        slate::array_len(&doc, slate::get_path(&doc, "fruits.0.varieties")) == 2 && str_at(&doc, "fruits.1.name", "banana") &&
+        str_at(&doc, "fruits.1.varieties.0.name", "plantain") && slate::get_path(&doc, "fruits.1.physical") == -1 &&
+        writes(&doc, "[[fruits]]\nname = \"apple\"\n\n[fruits.physical]\ncolor = \"red\"\nshape = \"round\"\n\n[[fruits.varieties]]\nname = \"red delicious\"\n\n[[fruits.varieties]]\nname = \"granny smith\"\n\n[[fruits]]\nname = \"banana\"\n\n[[fruits.varieties]]\nname = \"plantain\"\n")
+}
+
+fn test_array_of_tables_one_element() -> bool {
+    let doc = load("[[people]]\nfirst_name = \"Bruce\"\nlast_name = \"Springsteen\"\n")
+    return slate::array_len(&doc, slate::get(&doc, 0, "people")) == 1 && str_at(&doc, "people.0.last_name", "Springsteen")
+}
+
+fn test_array_of_tables_implicit_parent() -> bool {
+    let doc = load("[[a.b]]\nx = 1\n[[a.b]]\nx = 2\n[a]\ny = 3\n")
+    return int_at(&doc, "a.b.0.x", 1) && int_at(&doc, "a.b.1.x", 2) && int_at(&doc, "a.y", 3)
+}
+
+fn test_array_of_tables_inside_table() -> bool {
+    let doc = load("[a]\nx = 1\n[[a.b]]\ny = 1\n[[a.b]]\ny = 2\n[a.c]\nz = 3\n")
+    return int_at(&doc, "a.x", 1) && int_at(&doc, "a.b.1.y", 2) && int_at(&doc, "a.c.z", 3)
+}
+
+fn test_array_of_tables_sub_tables_per_element() -> bool {
+    let doc = load("[[a]]\n[a.b]\nx = 1\n[a.b.c]\ny = 1\n[[a]]\n[a.b]\nx = 2\n[a.b.c]\ny = 2\n")
+    return int_at(&doc, "a.0.b.x", 1) && int_at(&doc, "a.0.b.c.y", 1) && int_at(&doc, "a.1.b.x", 2) && int_at(&doc, "a.1.b.c.y", 2)
+}
+
+fn test_array_of_tables_deeply_nested() -> bool {
+    let doc = load("[[a]]\n[[a.b]]\n[[a.b.c]]\nx = 1\n[[a.b.c]]\nx = 2\n[[a.b]]\n[[a.b.c]]\nx = 3\n[[a]]\n[[a.b]]\n[[a.b.c]]\nx = 4\n")
+    return int_at(&doc, "a.0.b.0.c.1.x", 2) && int_at(&doc, "a.0.b.1.c.0.x", 3) && int_at(&doc, "a.1.b.0.c.0.x", 4) &&
+        slate::array_len(&doc, slate::get_path(&doc, "a.0.b")) == 2
+}
+
+fn test_array_of_tables_header_whitespace_and_quotes() -> bool {
+    let doc = load("[[ a . \"b c\" ]]\nx = 1\n[[a.'b c']]\nx = 2\n")
+    let a = slate::get(&doc, 0, "a")
+    let bc = slate::get(&doc, a, "b c")
+    return slate::array_len(&doc, bc) == 2 && id_int(&doc, slate::get_path_from(&doc, bc, "1.x"), 2)
+}
+
+fn test_array_of_tables_dotted_keys_in_elements() -> bool {
+    let doc = load("[[a]]\nb.c = 1\n[[a]]\nb.c = 2\n[a.b.d]\ne = 3\n")
+    return int_at(&doc, "a.0.b.c", 1) && int_at(&doc, "a.1.b.c", 2) && int_at(&doc, "a.1.b.d.e", 3)
+}
+
+fn test_invalid_array_of_tables_over_table() -> bool {
+    return bad("[fruit.physical]\ncolor = \"red\"\n[[fruit]]\nname = \"apple\"\n", ErrorKind::DuplicateTable, 3) &&
+        bad("[a]\n[[a]]\n", ErrorKind::DuplicateTable, 2) && bad("[[a]]\n[a]\n", ErrorKind::DuplicateTable, 2) &&
+        bad("a.b = 1\n[[a]]\n", ErrorKind::DuplicateTable, 2)
+}
+
+fn test_invalid_array_of_tables_static_array() -> bool {
+    return bad("fruits = []\n\n[[fruits]]\n", ErrorKind::StaticArray, 3) && bad("a = [{}]\n[[a]]\n", ErrorKind::StaticArray, 2) &&
+        bad("a = [1]\n[a.b]\n", ErrorKind::StaticArray, 2) && bad("[t]\na = [{b = 1}]\n[[t.a.c]]\n", ErrorKind::StaticArray, 3) &&
+        bad("a.b = []\n[[a.b]]\n", ErrorKind::StaticArray, 2)
+}
+
+fn test_invalid_array_of_tables_spec_conflicts() -> bool {
+    return bad("[[fruits]]\nname = \"apple\"\n\n[[fruits.varieties]]\nname = \"red delicious\"\n\n[fruits.varieties]\nname = \"granny smith\"\n", ErrorKind::DuplicateTable, 7) &&
+        bad("[[fruits]]\nname = \"apple\"\n\n[fruits.physical]\ncolor = \"red\"\n\n[[fruits.physical]]\ncolor = \"green\"\n", ErrorKind::DuplicateTable, 7)
+}
+
+fn test_invalid_array_of_tables_over_value() -> bool {
+    return bad("a = 1\n[[a]]\n", ErrorKind::DuplicateKey, 2) && bad("[[a]]\nb = 1\n[[a.b]]\n", ErrorKind::DuplicateKey, 3) &&
+        bad("[[a]]\nb = 1\n[a.b.c]\n", ErrorKind::NotATable, 3) && bad("[[a]]\nb = 1\n[a.b]\n", ErrorKind::DuplicateKey, 3)
+}
+
+fn test_invalid_array_of_tables_dotted_key_through_array() -> bool {
+    return bad("[[tab.arr]]\n[tab]\narr.val1 = 1\n", ErrorKind::NotATable, 3) && bad("[[a.b]]\n[a]\nb.c.d = 1\n", ErrorKind::NotATable, 3) &&
+        bad("[[a]]\n[a.b]\n[a.b]\n", ErrorKind::DuplicateTable, 3)
+}
+
+fn test_invalid_array_of_tables_brackets() -> bool {
+    return bad("[[]]\n", ErrorKind::InvalidKey, 1) && bad("[[a]\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("[[a] ]\n", ErrorKind::UnexpectedCharacter, 1) && bad("[[a]", ErrorKind::UnexpectedEnd, 1) &&
+        bad("[[a]]]\n", ErrorKind::UnexpectedCharacter, 1) && bad("[[a]] x\n", ErrorKind::UnexpectedCharacter, 1) &&
+        bad("[[a.]]\n", ErrorKind::InvalidKey, 1) && bad("[[[a]]]\n", ErrorKind::InvalidKey, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Control characters
+// ---------------------------------------------------------------------------
+
+fn forbidden_controls() -> bytes {
+    var list: bytes = seq_new()
+    for c in 0..32 {
+        if c != 9 && c != 10 && c != 13 {
+            push(list, c as u8)
+        }
+    }
+    push(list, 127)
+    return list
+}
+
+fn control_rejected(text: &str, at: i32, line: i32) -> bool {
+    var ok = true
+    let list = forbidden_controls()
+    for c in list {
+        let src = with_byte(text, at, c)
+        if !bad_bytes(&src, ErrorKind::ControlCharacter, line) {
+            print(c)
+            ok = false
+        }
+    }
+    return ok
+}
+
+fn test_invalid_control_in_basic_string() -> bool {
+    return control_rejected("a = 1\ns = \"ab\"\n", 12, 2)
+}
+
+fn test_invalid_control_in_literal_string() -> bool {
+    return control_rejected("s = 'ab'\n", 6, 1)
+}
+
+fn test_invalid_control_in_multiline_basic() -> bool {
+    return control_rejected("s = \"\"\"a\nb\"\"\"\n", 10, 2)
+}
+
+fn test_invalid_control_in_multiline_literal() -> bool {
+    return control_rejected("s = '''a\n\nb'''\n", 11, 3)
+}
+
+fn test_invalid_control_bare() -> bool {
+    return control_rejected("a = 1\nb = 2\n", 5, 1) && control_rejected("a = 1\nb = 2\n", 6, 2) &&
+        control_rejected("a = 1\nb = 2\n", 9, 2) && control_rejected("a = [1,  2]\n", 8, 1) && control_rejected("[a]\n", 3, 1)
+}
+
+fn test_invalid_control_bare_cr() -> bool {
+    let a = with_byte("a = 1\nb = 2\n", 5, '\r')
+    let ok = load_bytes(&a)
+    let b = with_byte("a = 1 \nb = 2\n", 5, '\r')
+    let c = with_byte("s = \"ab\"\n", 6, '\r')
+    let d = with_byte("s = 'ab'\n", 6, '\r')
+    let e = with_byte("s = \"\"\"ab\"\"\"\n", 8, '\r')
+    let f = with_byte("s = '''ab'''\n", 8, '\r')
+    let g = with_byte("a = 1\n", 6, '\r')
+    return int_at(&ok, "b", 2) && bad_bytes(&b, ErrorKind::ControlCharacter, 1) && bad_bytes(&c, ErrorKind::ControlCharacter, 1) &&
+        bad_bytes(&d, ErrorKind::ControlCharacter, 1) && bad_bytes(&e, ErrorKind::ControlCharacter, 1) &&
+        bad_bytes(&f, ErrorKind::ControlCharacter, 1) && bad_bytes(&g, ErrorKind::ControlCharacter, 2)
+}
+
+fn test_control_tab_is_allowed() -> bool {
+    let doc = load("a\t=\t\"x\ty\"\t#\tc\nb = 'x\ty'\nc = \"\"\"x\ty\"\"\"\nd = '''x\ty'''\ne = [\t1,\t2\t]\n")
+    return str_at(&doc, "a", "x\ty") && str_at(&doc, "b", "x\ty") && str_at(&doc, "c", "x\ty") && str_at(&doc, "d", "x\ty") &&
+        int_at(&doc, "e.1", 2) && writes(&doc, "a = \"x\\ty\"\nb = \"x\\ty\"\nc = \"x\\ty\"\nd = \"x\\ty\"\ne = [1, 2]\n")
+}
+
+fn test_control_escaped_is_allowed() -> bool {
+    let doc = load("s = \"\\u0000\\u0001\\u001F\\u007F\\b\\f\"\n")
+    return slate::string_len(&doc, slate::get(&doc, 0, "s")) == 6 && writes(&doc, "s = \"\\u0000\\u0001\\u001F\\u007F\\b\\f\"\n")
+}
+
+// ---------------------------------------------------------------------------
+// Encoding
+// ---------------------------------------------------------------------------
+
+fn utf8_rejected(text: &str, at: i32, b0: i32, b1: i32, b2: i32, b3: i32) -> bool {
+    let src = std::bytes_from_str(text)
+    var out: bytes = seq_new()
+    std::append_byte_slice(&mut out, src[0:at])
+    push(out, b0 as u8)
+    if b1 >= 0 {
+        push(out, b1 as u8)
+    }
+    if b2 >= 0 {
+        push(out, b2 as u8)
+    }
+    if b3 >= 0 {
+        push(out, b3 as u8)
+    }
+    std::append_byte_slice(&mut out, src[at:])
+    match slate::parse(&out) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            if ek(e.kind) != 2 || e.offset != at {
+                show_error(e)
+                return false
+            }
+            return true
+        }
+    }
+}
+
+// Every way a byte sequence can fail to be UTF-8, inside `text` at `at`.
+fn all_bad_utf8(text: &str, at: i32) -> bool {
+    return utf8_rejected(text, at, 255, -1, -1, -1) && utf8_rejected(text, at, 128, -1, -1, -1) &&
+        utf8_rejected(text, at, 191, -1, -1, -1) && utf8_rejected(text, at, 192, 128, -1, -1) &&
+        utf8_rejected(text, at, 193, 191, -1, -1) && utf8_rejected(text, at, 195, -1, -1, -1) &&
+        utf8_rejected(text, at, 195, 40, -1, -1) && utf8_rejected(text, at, 224, 128, 128, -1) &&
+        utf8_rejected(text, at, 224, 159, 191, -1) && utf8_rejected(text, at, 226, 130, -1, -1) &&
+        utf8_rejected(text, at, 237, 160, 128, -1) && utf8_rejected(text, at, 237, 191, 191, -1) &&
+        utf8_rejected(text, at, 240, 128, 128, 128) && utf8_rejected(text, at, 240, 143, 191, 191) &&
+        utf8_rejected(text, at, 240, 159, 152, -1) && utf8_rejected(text, at, 244, 144, 128, 128) &&
+        utf8_rejected(text, at, 245, 128, 128, 128) && utf8_rejected(text, at, 248, 136, 128, 128) &&
+        utf8_rejected(text, at, 254, -1, -1, -1)
+}
+
+fn test_invalid_encoding_in_basic_string() -> bool {
+    return all_bad_utf8("s = \"ab\"\n", 6)
+}
+
+fn test_invalid_encoding_in_literal_string() -> bool {
+    return all_bad_utf8("s = 'ab'\n", 6)
+}
+
+fn test_invalid_encoding_in_multiline_strings() -> bool {
+    return all_bad_utf8("s = \"\"\"a\nb\"\"\"\n", 9) && all_bad_utf8("s = '''a\nb'''\n", 9)
+}
+
+fn test_invalid_encoding_in_comment() -> bool {
+    return all_bad_utf8("a = 1 # cd\n", 9)
+}
+
+fn test_invalid_encoding_bare() -> bool {
+    return all_bad_utf8("a = 1\nb = 2\n", 0) && all_bad_utf8("a = 1\nb = 2\n", 4) && all_bad_utf8("a = 1\nb = 2\n", 5) &&
+        all_bad_utf8("a = 1\nb = 2\n", 7) && all_bad_utf8("[a]\n", 1) && all_bad_utf8("a = [1, ]\n", 8)
+}
+
+fn test_invalid_encoding_truncated_at_end() -> bool {
+    var a = std::bytes_from_str("s = \"x")
+    push(a, 226)
+    push(a, 130)
+    var b = std::bytes_from_str("# c ")
+    push(b, 240)
+    push(b, 159)
+    push(b, 152)
+    return bad_bytes(&a, ErrorKind::InvalidUtf8, 1) && bad_bytes(&b, ErrorKind::InvalidUtf8, 1)
+}
+
+fn test_invalid_encoding_utf16() -> bool {
+    var le: bytes = seq_new()
+    push(le, 255)
+    push(le, 254)
+    push(le, 'a')
+    push(le, 0)
+    var plain: bytes = seq_new()
+    push(plain, 'a')
+    push(plain, 0)
+    push(plain, '=')
+    push(plain, 0)
+    push(plain, '1')
+    push(plain, 0)
+    return bad_bytes(&le, ErrorKind::InvalidUtf8, 1) && bad_bytes(&plain, ErrorKind::ControlCharacter, 1)
+}
+
+fn test_encoding_boundary_code_points() -> bool {
+    let doc = load("s = \"\xc2\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xef\xbf\xbf\xf0\x90\x80\x80\xf4\x8f\xbf\xbf\" # \xc2\x80\xf4\x8f\xbf\xbf\n")
+    return slate::string_len(&doc, slate::get(&doc, 0, "s")) == 24
+}
+
+fn test_encoding_bom_at_start() -> bool {
+    let doc = load("\xef\xbb\xbfa = 1\n")
+    let only = load("\xef\xbb\xbf")
+    return int_at(&doc, "a", 1) && slate::table_len(&only, 0) == 0
+}
+
+fn test_invalid_encoding_bom_elsewhere() -> bool {
+    return bad("a = 1\n\xef\xbb\xbfb = 2\n", ErrorKind::InvalidKey, 2) && bad("\xef\xbb\xbf\xef\xbb\xbfa = 1\n", ErrorKind::InvalidKey, 1) &&
+        bad("a = \xef\xbb\xbf1\n", ErrorKind::InvalidValue, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Line endings and error positions
+// ---------------------------------------------------------------------------
+
+fn test_crlf_everywhere() -> bool {
+    let doc = load("# c\r\na = 1\r\n\r\n[t]\r\nb = [\r\n  1,\r\n  2\r\n]\r\ns = \"x\"\r\n[[u]]\r\nk = 'v'")
+    return int_at(&doc, "a", 1) && int_at(&doc, "t.b.1", 2) && str_at(&doc, "t.s", "x") && str_at(&doc, "u.0.k", "v")
+}
+
+fn test_no_final_newline() -> bool {
+    let a = load("a = 1")
+    let b = load("a = \"x\"")
+    let c = load("[t]")
+    let d = load("a = [1]")
+    let e = load("a = {b = 1}")
+    let f = load("a = 1979-05-27")
+    return int_at(&a, "a", 1) && str_at(&b, "a", "x") && kind_at(&c, "t", Kind::Table) && int_at(&d, "a.0", 1) &&
+        int_at(&e, "a.b", 1) && kind_at(&f, "a", Kind::LocalDate)
+}
+
+fn position_is(text: &str, kind: ErrorKind, line: i32, column: i32, offset: i32) -> bool {
+    let src = std::bytes_from_str(text)
+    match slate::parse(&src) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            if ek(e.kind) == ek(kind) && e.line == line && e.column == column && e.offset == offset {
+                return true
+            }
+            show_error(e)
+            print(e.offset)
+            return false
+        }
+    }
+}
+
+fn test_error_positions() -> bool {
+    return position_is("a = 1\nb = 01\n", ErrorKind::InvalidNumber, 2, 5, 10) &&
+        position_is("= 1", ErrorKind::InvalidKey, 1, 1, 0) &&
+        position_is("a = 1\r\nb = 2\r\n  c = \"x\\q\"\r\n", ErrorKind::InvalidEscape, 3, 9, 22) &&
+        position_is("a = 1\n\n\na = 2\n", ErrorKind::DuplicateKey, 4, 1, 8) &&
+        position_is("[a]\nx = 1\n[b.c]\n[ a ]\n", ErrorKind::DuplicateTable, 4, 3, 18) &&
+        position_is("a = [1, 2", ErrorKind::UnexpectedEnd, 1, 10, 9) &&
+        position_is("a = \"\xc3\xa9\" x\n", ErrorKind::UnexpectedCharacter, 1, 10, 9) &&
+        position_is("k = \"\"\"\nabc\n", ErrorKind::UnterminatedString, 1, 5, 4)
+}
+
+fn test_error_first_problem_wins() -> bool {
+    var src = std::bytes_from_str("a = 01\nb = \"")
+    push(src, 255)
+    push(src, 0)
+    return bad_bytes(&src, ErrorKind::InvalidNumber, 1) && bad("a = 1\na = 2\nb = [\n", ErrorKind::DuplicateKey, 2)
+}
+
+fn error_text(text: &str, want: &str) -> bool {
+    let src = std::bytes_from_str(text)
+    match slate::parse(&src) {
+        Ok(doc) => { return false }
+        Err(e) => {
+            var msg: bytes = seq_new()
+            std::append_str(&mut msg, "x: ")
+            slate::append_error(&mut msg, e)
+            if !std::bytes_eq_str(&msg, want) {
+                print(&msg)
+                return false
+            }
+            return true
+        }
+    }
+}
+
+fn test_error_messages() -> bool {
+    return error_text("a = 1\na = 2\n", "x: line 2, column 1: duplicate key") &&
+        error_text("a = 1e999", "x: line 1, column 5: float out of range") &&
+        error_text("a = 99999999999999999999", "x: line 1, column 5: integer out of range") &&
+        error_text("[a]\n[a]", "x: line 2, column 2: table defined twice") &&
+        error_text("a = {}\na.b = 1", "x: line 2, column 1: inline table cannot be extended") &&
+        error_text("a = []\n[[a]]", "x: line 2, column 3: array cannot be extended") &&
+        error_text("a = 1\n[a.b]", "x: line 2, column 2: key is not a table") &&
+        error_text("a = \"x", "x: line 1, column 5: unterminated string") &&
+        error_text("a = \"\\z\"", "x: line 1, column 6: invalid escape sequence") &&
+        error_text("a = 1979-02-30", "x: line 1, column 5: invalid date or time") &&
+        error_text("a = 1_", "x: line 1, column 6: invalid number") &&
+        error_text("a = ?", "x: line 1, column 5: invalid value") &&
+        error_text("? = 1", "x: line 1, column 1: invalid key") &&
+        error_text("a = 1 ?", "x: line 1, column 7: unexpected character") &&
+        error_text("a = [", "x: line 1, column 6: unexpected end of input")
+}
+
+fn test_error_messages_bytes() -> bool {
+    var ctl = std::bytes_from_str("a = 1 # ")
+    push(ctl, 1)
+    var enc = std::bytes_from_str("a = '")
+    push(enc, 200)
+    var m1: bytes = seq_new()
+    var m2: bytes = seq_new()
+    match slate::parse(&ctl) {
+        Ok(doc) => { return false }
+        Err(e) => { slate::append_error(&mut m1, e) }
+    }
+    match slate::parse(&enc) {
+        Ok(doc) => { return false }
+        Err(e) => { slate::append_error(&mut m2, e) }
+    }
+    return std::bytes_eq_str(&m1, "line 1, column 9: control character not allowed") &&
+        std::bytes_eq_str(&m2, "line 1, column 6: invalid UTF-8")
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+fn nested_arrays(depth: i32, inner: &str) -> bytes {
+    var t = std::bytes_from_str("a = ")
+    for i in 0..depth {
+        push(t, '[')
+    }
+    std::append_str(&mut t, inner)
+    for i in 0..depth {
+        push(t, ']')
+    }
+    return t
+}
+
+fn test_limit_array_depth() -> bool {
+    let deepest = nested_arrays(128, "")
+    let with_value = nested_arrays(127, "1")
+    let too_deep = nested_arrays(128, "1")
+    let far_too_deep = nested_arrays(129, "")
+    let doc = load_bytes(&deepest)
+    let doc2 = load_bytes(&with_value)
+    return slate::max_depth() == 128 && kind_at(&doc, "a", Kind::Array) && kind_at(&doc2, "a", Kind::Array) &&
+        bad_bytes(&too_deep, ErrorKind::TooDeep, 1) && bad_bytes(&far_too_deep, ErrorKind::TooDeep, 1)
+}
+
+fn test_limit_hostile_array_depth() -> bool {
+    var t = std::bytes_from_str("a = ")
+    for i in 0..200000 {
+        push(t, '[')
+    }
+    return bad_bytes(&t, ErrorKind::TooDeep, 1)
+}
+
+fn test_limit_inline_table_depth() -> bool {
+    var ok_text = std::bytes_from_str("a = ")
+    var bad_text = std::bytes_from_str("a = ")
+    for i in 0..127 {
+        std::append_str(&mut ok_text, "{a = ")
+    }
+    for i in 0..128 {
+        std::append_str(&mut bad_text, "{a = ")
+    }
+    push(ok_text, '1')
+    push(bad_text, '1')
+    for i in 0..127 {
+        push(ok_text, '}')
+    }
+    for i in 0..128 {
+        push(bad_text, '}')
+    }
+    let doc = load_bytes(&ok_text)
+    var hostile = std::bytes_from_str("a = ")
+    for i in 0..100000 {
+        std::append_str(&mut hostile, "{a = ")
+    }
+    return kind_at(&doc, "a.a.a", Kind::Table) && bad_bytes(&bad_text, ErrorKind::TooDeep, 1) && bad_bytes(&hostile, ErrorKind::TooDeep, 1)
+}
+
+fn dotted(parts: i32) -> bytes {
+    var t: bytes = seq_new()
+    for i in 0..parts {
+        if i > 0 {
+            push(t, '.')
+        }
+        push(t, 'k')
+    }
+    return t
+}
+
+fn test_limit_dotted_key_depth() -> bool {
+    var ok_text = dotted(128)
+    std::append_str(&mut ok_text, " = 1\n")
+    var bad_text = dotted(129)
+    std::append_str(&mut bad_text, " = 1\n")
+    var hostile = dotted(100000)
+    std::append_str(&mut hostile, " = 1\n")
+    let doc = load_bytes(&ok_text)
+    return kind_at(&doc, "k.k.k", Kind::Table) && bad_bytes(&bad_text, ErrorKind::TooDeep, 1) && bad_bytes(&hostile, ErrorKind::TooDeep, 1)
+}
+
+fn test_limit_header_depth() -> bool {
+    var ok_text: bytes = seq_new()
+    push(ok_text, '[')
+    std::append_bytes(&mut ok_text, &dotted(128))
+    std::append_str(&mut ok_text, "]\n")
+    var bad_text: bytes = seq_new()
+    push(bad_text, '[')
+    std::append_bytes(&mut bad_text, &dotted(129))
+    std::append_str(&mut bad_text, "]\n")
+    var value_text: bytes = seq_new()
+    push(value_text, '[')
+    std::append_bytes(&mut value_text, &dotted(128))
+    std::append_str(&mut value_text, "]\nx = 1\n")
+    var tables_ok: bytes = seq_new()
+    std::append_str(&mut tables_ok, "[[")
+    std::append_bytes(&mut tables_ok, &dotted(127))
+    std::append_str(&mut tables_ok, "]]\n")
+    var tables_bad: bytes = seq_new()
+    std::append_str(&mut tables_bad, "[[")
+    std::append_bytes(&mut tables_bad, &dotted(128))
+    std::append_str(&mut tables_bad, "]]\n")
+    let doc = load_bytes(&ok_text)
+    let doc2 = load_bytes(&tables_ok)
+    return kind_at(&doc, "k.k", Kind::Table) && kind_at(&doc2, "k.k", Kind::Table) && bad_bytes(&bad_text, ErrorKind::TooDeep, 1) &&
+        bad_bytes(&value_text, ErrorKind::TooDeep, 2) && bad_bytes(&tables_bad, ErrorKind::TooDeep, 1)
+}
+
+fn test_limit_input_length() -> bool {
+    var big: bytes = seq_new()
+    let n = slate::max_input_len()
+    for i in 0..n {
+        push(big, ' ')
+    }
+    var ok = false
+    match slate::parse(&big) {
+        Ok(doc) => { ok = slate::table_len(&doc, 0) == 0 }
+        Err(e) => { ok = false }
+    }
+    push(big, ' ')
+    return ok && n == 67108864 && bad_bytes(&big, ErrorKind::TooLarge, 1)
+}
+
+fn test_many_keys_in_one_table() -> bool {
+    var t: bytes = seq_new()
+    let n = 20000
+    for i in 0..n {
+        push(t, 'k')
+        std::append_i64_decimal(&mut t, i as i64)
+        std::append_str(&mut t, " = ")
+        std::append_i64_decimal(&mut t, (i * 3) as i64)
+        push(t, '\n')
+    }
+    let doc = load_bytes(&t)
+    var dup = std::clone_bytes(&t)
+    std::append_str(&mut dup, "k777 = 0\n")
+    return slate::table_len(&doc, 0) == n && int_at(&doc, "k0", 0) && int_at(&doc, "k19999", 59997) && int_at(&doc, "k12345", 37035) &&
+        slate::get(&doc, 0, "k20000") == -1 && bad_bytes(&dup, ErrorKind::DuplicateKey, n + 1)
+}
+
+fn test_many_tables_and_elements() -> bool {
+    var t: bytes = seq_new()
+    for i in 0..3000 {
+        std::append_str(&mut t, "[[row]]\nid = ")
+        std::append_i64_decimal(&mut t, i as i64)
+        std::append_str(&mut t, "\ntags = [\"a\", \"b\"]\n[row.meta]\nok = true\n")
+    }
+    let doc = load_bytes(&t)
+    return slate::array_len(&doc, slate::get(&doc, 0, "row")) == 3000 && int_at(&doc, "row.2999.id", 2999) &&
+        bool_at(&doc, "row.1500.meta.ok", true) && str_at(&doc, "row.42.tags.1", "b")
+}
+
+// ---------------------------------------------------------------------------
+// Navigation and typed reads
+// ---------------------------------------------------------------------------
+
+fn test_get_and_get_path() -> bool {
+    let doc = load("title = \"x\"\n[server]\nport = 8080\n[server.tls]\nport = 8443\n\"a.b\" = 1\n")
+    let server = slate::get(&doc, 0, "server")
+    let tls = slate::get(&doc, server, "tls")
+    return server > 0 && tls > 0 && slate::get_path(&doc, "server.tls") == tls && slate::get_path(&doc, "server") == server &&
+        slate::get_path(&doc, "") == 0 && int_at(&doc, "server.tls.port", 8443) && slate::get(&doc, tls, "a.b") >= 0 &&
+        slate::get_path(&doc, "server.tls.a.b") == -1 && slate::get(&doc, 0, "server.port") == -1 &&
+        slate::get(&doc, 0, "missing") == -1 && slate::get_path(&doc, "server.missing.port") == -1 &&
+        slate::get_path(&doc, "title.x") == -1 && slate::get_path(&doc, "server.") == -1 && slate::get_path(&doc, ".server") == -1
+}
+
+fn test_get_rejects_non_tables_and_bad_ids() -> bool {
+    let doc = load("a = [1]\nb = 1\n[t]\nx = 1\n")
+    return slate::get(&doc, slate::get(&doc, 0, "a"), "0") == -1 && slate::get(&doc, slate::get(&doc, 0, "b"), "x") == -1 &&
+        slate::get(&doc, -1, "x") == -1 && slate::get(&doc, 1000, "x") == -1 && slate::get(&doc, -2147483647, "x") == -1 &&
+        slate::get_path_from(&doc, -1, "x") == -1 && slate::get_path_from(&doc, 1000, "") == -1 &&
+        slate::get_path_from(&doc, slate::get(&doc, 0, "t"), "x") > 0
+}
+
+fn test_get_path_array_index() -> bool {
+    let doc = load("a = [10, [20, 30], {k = 40}]\n[[s]]\nname = \"n0\"\n[[s]]\nname = \"n1\"\n")
+    return int_at(&doc, "a.0", 10) && int_at(&doc, "a.1.1", 30) && int_at(&doc, "a.2.k", 40) && str_at(&doc, "s.1.name", "n1") &&
+        slate::get_path(&doc, "a.3") == -1 && slate::get_path(&doc, "a.-1") == -1 && slate::get_path(&doc, "a.x") == -1 &&
+        slate::get_path(&doc, "a.") == -1 && slate::get_path(&doc, "a.00") == slate::get_path(&doc, "a.0") &&
+        slate::get_path(&doc, "a.99999999999999999999") == -1 && slate::get_path(&doc, "a.1.2") == -1
+}
+
+fn test_get_path_empty_key_parts() -> bool {
+    let doc = load("\"\" = 1\n[t]\n\"\" = 2\n")
+    return slate::get_path(&doc, "") == 0 && int_at(&doc, "t.", 2) && slate::get_path(&doc, ".") == -1
+}
+
+fn test_kind_of_everything() -> bool {
+    let doc = load("s = \"\"\ni = 1\nf = 1.0\nb = true\na = []\nt = {}\n")
+    return kind_at(&doc, "s", Kind::String) && kind_at(&doc, "i", Kind::Integer) && kind_at(&doc, "f", Kind::Float) &&
+        kind_at(&doc, "b", Kind::Boolean) && kind_at(&doc, "a", Kind::Array) && kind_at(&doc, "t", Kind::Table) &&
+        kind_at(&doc, "", Kind::Table) && kind_at(&doc, "missing", Kind::Missing) && kc(slate::kind(&doc, -1)) == 0 &&
+        kc(slate::kind(&doc, 7)) == 0 && kc(slate::kind(&doc, 2147483647)) == 0
+}
+
+fn test_reads_of_missing_ids() -> bool {
+    let doc = load("a = 1\n")
+    var ok = slate::array_len(&doc, -1) == 0 && slate::table_len(&doc, -1) == 0 && slate::table_len(&doc, 1) == 0 &&
+        slate::array_len(&doc, 0) == 0 && slate::table_value_at(&doc, -1, 0) == -1 && slate::table_value_at(&doc, 0, 1) == -1 &&
+        slate::table_value_at(&doc, 0, 0) == 1
+    match slate::as_i64(&doc, -1) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match slate::as_f64(&doc, 50) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match slate::as_bool(&doc, -1) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    match slate::as_date_time(&doc, -1) {
+        Some(v) => { ok = false }
+        None => { }
+    }
+    return ok
+}
+
+fn test_defaults() -> bool {
+    let doc = load("[server]\nport = 8080\ndebug = true\nratio = 0.5\nworkers = 4\nname = \"main\"\n")
+    var name: bytes = seq_new()
+    let found = slate::string_or(&doc, "server.name", "none", &mut name)
+    push(name, '/')
+    let missing = slate::string_or(&doc, "server.title", "none", &mut name)
+    push(name, '/')
+    let wrong = slate::string_or(&doc, "server.port", "?", &mut name)
+    return slate::i64_or(&doc, "server.port", 1) == 8080 && slate::i64_or(&doc, "server.missing", 7) == 7 &&
+        slate::i64_or(&doc, "server.name", 7) == 7 && slate::i64_or(&doc, "server.ratio", 7) == 7 &&
+        slate::bool_or(&doc, "server.debug", false) && slate::bool_or(&doc, "server.quiet", true) &&
+        !slate::bool_or(&doc, "server.port", false) && slate::f64_or(&doc, "server.ratio", 9.0) == 0.5 &&
+        slate::f64_or(&doc, "server.workers", 9.0) == 4.0 && slate::f64_or(&doc, "server.name", 9.0) == 9.0 &&
+        slate::f64_or(&doc, "nowhere", 2.5) == 2.5 && found && !missing && !wrong && std::bytes_eq_str(&name, "main/none/?")
+}
+
+fn test_table_iteration() -> bool {
+    let doc = load("b = 2\na = 1\n[t]\nz = 26\n")
+    var keys: bytes = seq_new()
+    var sum: i64 = 0
+    for i in 0..slate::table_len(&doc, 0) {
+        let got = slate::table_key_at(&doc, 0, i, &mut keys)
+        push(keys, ',')
+        match slate::as_i64(&doc, slate::table_value_at(&doc, 0, i)) {
+            Some(v) => { sum += v }
+            None => { }
+        }
+    }
+    return std::bytes_eq_str(&keys, "b,a,t,") && sum == 3 && slate::table_len(&doc, slate::get(&doc, 0, "t")) == 1
+}
+
+// ---------------------------------------------------------------------------
+// Equality
+// ---------------------------------------------------------------------------
+
+fn same(a: &str, b: &str) -> bool {
+    let da = load(a)
+    let db = load(b)
+    return slate::equal(&da, &db) && slate::equal(&db, &da)
+}
+
+fn test_equal_ignores_layout() -> bool {
+    return same("a = 1\nb = 2\n", "b = 2\na = 1\n") && same("[t]\nx = 1\n", "t = {x = 1}\n") && same("t.x = 1\n", "[t]\nx = 1\n") &&
+        same("[[a]]\nx = 1\n[[a]]\nx = 2\n", "a = [{x = 1}, {x = 2}]\n") && same("s = '''a\nb'''\n", "s = \"a\\nb\"\n") &&
+        same("i = 0x10\n", "i = 16\n") && same("f = 1e3\n", "f = 1000.0\n") && same("", "# nothing\n") &&
+        same("d = 1979-05-27 07:32:00z\n", "d = 1979-05-27T07:32:00+00:00\n")
+}
+
+fn test_equal_tells_values_apart() -> bool {
+    return !same("a = 1\n", "a = 2\n") && !same("a = 1\n", "a = 1.0\n") && !same("a = 1\n", "b = 1\n") &&
+        !same("a = 1\n", "a = 1\nb = 2\n") && !same("a = [1, 2]\n", "a = [2, 1]\n") && !same("a = [1]\n", "a = [1, 1]\n") &&
+        !same("a = \"x\"\n", "a = \"X\"\n") && !same("a = true\n", "a = false\n") && !same("a = true\n", "a = 1\n") &&
+        !same("a = {}\n", "a = []\n") && !same("t.a = 1\n", "t.b = 1\n") && !same("a = \"1\"\n", "a = 1\n")
+}
+
+fn test_equal_floats_and_dates() -> bool {
+    return same("a = nan\n", "a = -nan\n") && !same("a = 0.0\n", "a = -0.0\n") && same("a = inf\n", "a = +inf\n") &&
+        !same("a = inf\n", "a = -inf\n") && !same("a = nan\n", "a = inf\n") && !same("a = 1979-05-27\n", "a = 1979-05-28\n") &&
+        !same("a = 1979-05-27T00:00:00\n", "a = 1979-05-27T00:00:00Z\n") && !same("a = 1979-05-27\n", "a = 1979-05-27T00:00:00\n") &&
+        !same("a = 00:00:00\n", "a = 00:00:00.000000001\n") && !same("a = 1979-05-27T00:00:00Z\n", "a = 1979-05-27T00:00:00+01:00\n")
+}
+
+// ---------------------------------------------------------------------------
+// Building and writing
+// ---------------------------------------------------------------------------
+
+// The built document serializes to `want` and parses back equal.
+fn built(doc: &Document, want: &str) -> bool {
+    if !writes(doc, want) {
+        return false
+    }
+    let back = load(want)
+    if !slate::equal(doc, &back) {
+        print("built document differs from its parsed text")
+        return false
+    }
+    return true
+}
+
+fn test_build_scalars() -> bool {
+    var doc = slate::new_document()
+    let a = slate::set_string(&mut doc, 0, "title", "TOML Example")
+    let b = slate::set_i64(&mut doc, 0, "port", 8080)
+    let c = slate::set_f64(&mut doc, 0, "ratio", 0.25)
+    let d = slate::set_bool(&mut doc, 0, "debug", true)
+    let e = slate::set_bool(&mut doc, 0, "quiet", false)
+    return a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && slate::table_len(&doc, 0) == 5 &&
+        built(&doc, "title = \"TOML Example\"\nport = 8080\nratio = 0.25\ndebug = true\nquiet = false\n")
+}
+
+fn test_build_tables() -> bool {
+    var doc = slate::new_document()
+    let server = slate::add_table(&mut doc, 0, "server")
+    let tls = slate::add_table(&mut doc, server, "tls")
+    let x = slate::set_i64(&mut doc, tls, "port", 8443)
+    let y = slate::set_string(&mut doc, server, "host", "localhost")
+    let z = slate::set_string(&mut doc, 0, "name", "after")
+    let empty = slate::add_table(&mut doc, 0, "empty")
+    return server > 0 && tls > 0 && empty > 0 && int_at(&doc, "server.tls.port", 8443) &&
+        built(&doc, "name = \"after\"\n\n[server]\nhost = \"localhost\"\n\n[server.tls]\nport = 8443\n\n[empty]\n")
+}
+
+fn test_build_arrays() -> bool {
+    var doc = slate::new_document()
+    let a = slate::add_array(&mut doc, 0, "a")
+    let i0 = slate::push_i64(&mut doc, a, 1)
+    let i1 = slate::push_string(&mut doc, a, "two")
+    let i2 = slate::push_f64(&mut doc, a, 3.5)
+    let i3 = slate::push_bool(&mut doc, a, true)
+    let inner = slate::push_array(&mut doc, a)
+    let i4 = slate::push_i64(&mut doc, inner, -4)
+    let t = slate::push_table(&mut doc, a)
+    let i5 = slate::set_string(&mut doc, t, "k", "v")
+    let none = slate::add_array(&mut doc, 0, "none")
+    return i0 > 0 && i1 > 0 && i2 > 0 && i3 > 0 && i4 > 0 && i5 > 0 && slate::array_len(&doc, a) == 6 &&
+        built(&doc, "a = [1, \"two\", 3.5, true, [-4], {k = \"v\"}]\nnone = []\n")
+}
+
+fn test_build_array_of_tables() -> bool {
+    var doc = slate::new_document()
+    let servers = slate::add_array(&mut doc, 0, "servers")
+    let s0 = slate::push_table(&mut doc, servers)
+    let a = slate::set_string(&mut doc, s0, "name", "alpha")
+    let s1 = slate::push_table(&mut doc, servers)
+    let b = slate::set_string(&mut doc, s1, "name", "beta")
+    let opts = slate::add_table(&mut doc, s1, "opts")
+    let c = slate::set_bool(&mut doc, opts, "fast", true)
+    let ports = slate::add_array(&mut doc, s1, "ports")
+    let p = slate::push_table(&mut doc, ports)
+    let d = slate::set_i64(&mut doc, p, "n", 80)
+    let last = slate::set_i64(&mut doc, 0, "version", 2)
+    return built(&doc, "version = 2\n\n[[servers]]\nname = \"alpha\"\n\n[[servers]]\nname = \"beta\"\n\n[servers.opts]\nfast = true\n\n[[servers.ports]]\nn = 80\n")
+}
+
+fn test_build_nested_inline() -> bool {
+    var doc = slate::new_document()
+    let a = slate::add_array(&mut doc, 0, "mixed")
+    let t = slate::push_table(&mut doc, a)
+    let sub = slate::add_table(&mut doc, t, "sub table")
+    let x = slate::set_i64(&mut doc, sub, "x", 1)
+    let arr = slate::add_array(&mut doc, sub, "list")
+    let t2 = slate::push_table(&mut doc, arr)
+    let y = slate::set_string(&mut doc, t2, "", "empty key")
+    let e = slate::push_table(&mut doc, arr)
+    let n = slate::push_i64(&mut doc, a, 7)
+    return built(&doc, "mixed = [{\"sub table\" = {x = 1, list = [{\"\" = \"empty key\"}, {}]}}, 7]\n")
+}
+
+fn test_build_key_quoting() -> bool {
+    var doc = slate::new_document()
+    let a = slate::set_i64(&mut doc, 0, "bare_key-1", 1)
+    let b = slate::set_i64(&mut doc, 0, "has space", 2)
+    let c = slate::set_i64(&mut doc, 0, "dotted.key", 3)
+    let d = slate::set_i64(&mut doc, 0, "", 4)
+    let e = slate::set_i64(&mut doc, 0, "quote\"back\\slash", 5)
+    let f = slate::set_i64(&mut doc, 0, "\xc3\xa9", 6)
+    let g = slate::set_i64(&mut doc, 0, "tab\tnl\n", 7)
+    let t = slate::add_table(&mut doc, 0, "a.b")
+    let u = slate::add_table(&mut doc, t, "c d")
+    let h = slate::set_i64(&mut doc, u, "x", 8)
+    return built(&doc, "bare_key-1 = 1\n\"has space\" = 2\n\"dotted.key\" = 3\n\"\" = 4\n\"quote\\\"back\\\\slash\" = 5\n\"\xc3\xa9\" = 6\n\"tab\\tnl\\n\" = 7\n\n[\"a.b\".\"c d\"]\nx = 8\n")
+}
+
+fn test_build_string_escaping() -> bool {
+    var doc = slate::new_document()
+    let a = slate::set_string(&mut doc, 0, "a", "quote \" backslash \\ tab \t newline \n cr \r")
+    let b = slate::set_string(&mut doc, 0, "b", "\x08\x0c\x01\x1f\x7f\0")
+    let c = slate::set_string(&mut doc, 0, "c", "\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80 '''\"\"\"")
+    let d = slate::set_string(&mut doc, 0, "d", "")
+    return built(&doc, "a = \"quote \\\" backslash \\\\ tab \\t newline \\n cr \\r\"\nb = \"\\b\\f\\u0001\\u001F\\u007F\\u0000\"\nc = \"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80 '''\\\"\\\"\\\"\"\nd = \"\"\n")
+}
+
+fn test_build_floats() -> bool {
+    var doc = slate::new_document()
+    let zero = 0.0
+    let a = slate::set_f64(&mut doc, 0, "a", 1.0)
+    let b = slate::set_f64(&mut doc, 0, "b", -zero)
+    let c = slate::set_f64(&mut doc, 0, "c", 1.0 / zero)
+    let d = slate::set_f64(&mut doc, 0, "d", -1.0 / zero)
+    let e = slate::set_f64(&mut doc, 0, "e", zero / zero)
+    let f = slate::set_f64(&mut doc, 0, "f", 1.0e300)
+    let g = slate::set_f64(&mut doc, 0, "g", 1.0e-7)
+    let h = slate::set_f64(&mut doc, 0, "h", 0.1 + 0.2)
+    let i = slate::set_f64(&mut doc, 0, "i", 123456789012345678.0)
+    return built(&doc, "a = 1.0\nb = -0.0\nc = inf\nd = -inf\ne = nan\nf = 1e+300\ng = 1e-7\nh = 0.30000000000000004\ni = 123456789012345680.0\n")
+}
+
+fn test_build_integers() -> bool {
+    var doc = slate::new_document()
+    let max: i64 = 9223372036854775807
+    let a = slate::set_i64(&mut doc, 0, "max", max)
+    let b = slate::set_i64(&mut doc, 0, "min", -max - 1)
+    let c = slate::set_i64(&mut doc, 0, "zero", 0)
+    return built(&doc, "max = 9223372036854775807\nmin = -9223372036854775808\nzero = 0\n")
+}
+
+fn test_build_date_times() -> bool {
+    var doc = slate::new_document()
+    let a = slate::set_date_time(&mut doc, 0, "a", with_offset(date_time(1979, 5, 27, 7, 32, 0, 0), 0))
+    let b = slate::set_date_time(&mut doc, 0, "b", with_offset(date_time(1979, 5, 27, 0, 32, 0, 999999000), -420))
+    let c = slate::set_date_time(&mut doc, 0, "c", date_time(2024, 2, 29, 23, 59, 60, 1))
+    let d = slate::set_date_time(&mut doc, 0, "d", date(1, 1, 1))
+    let e = slate::set_date_time(&mut doc, 0, "e", time(1, 2, 3, 40000000))
+    let arr = slate::add_array(&mut doc, 0, "f")
+    let f = slate::push_date_time(&mut doc, arr, with_offset(date_time(2000, 1, 1, 0, 0, 0, 0), 345))
+    let g = slate::push_date_time(&mut doc, arr, date(1979, 13, 1))
+    return a > 0 && b > 0 && c > 0 && d > 0 && e > 0 && f > 0 && g == -1 && kind_at(&doc, "a", Kind::OffsetDateTime) &&
+        kind_at(&doc, "c", Kind::LocalDateTime) && kind_at(&doc, "d", Kind::LocalDate) && kind_at(&doc, "e", Kind::LocalTime) &&
+        built(&doc, "a = 1979-05-27T07:32:00Z\nb = 1979-05-27T00:32:00.999999-07:00\nc = 2024-02-29T23:59:60.000000001\nd = 0001-01-01\ne = 01:02:03.04\nf = [2000-01-01T00:00:00+05:45]\n")
+}
+
+fn test_build_date_time_absent_parts_are_cleared() -> bool {
+    var doc = slate::new_document()
+    var d = date(2024, 6, 1)
+    d.hour = 9
+    d.nanosecond = 5
+    d.offset_minutes = 60
+    let a = slate::set_date_time(&mut doc, 0, "d", d)
+    var t = time(1, 2, 3, 0)
+    t.year = 1999
+    t.month = 99
+    let b = slate::set_date_time(&mut doc, 0, "t", t)
+    return a > 0 && b > 0 && dt_at(&doc, "d", date(2024, 6, 1)) && dt_at(&doc, "t", time(1, 2, 3, 0)) &&
+        built(&doc, "d = 2024-06-01\nt = 01:02:03\n")
+}
+
+fn test_build_invalid_date_times() -> bool {
+    var doc = slate::new_document()
+    var no_parts = date(2024, 1, 1)
+    no_parts.has_date = false
+    var offset_only_date = date(2024, 1, 1)
+    offset_only_date.has_offset = true
+    var offset_time = time(1, 2, 3, 0)
+    offset_time.has_offset = true
+    let a = slate::set_date_time(&mut doc, 0, "a", no_parts)
+    let b = slate::set_date_time(&mut doc, 0, "a", offset_only_date)
+    let c = slate::set_date_time(&mut doc, 0, "a", offset_time)
+    let d = slate::set_date_time(&mut doc, 0, "a", date(2023, 2, 29))
+    let e = slate::set_date_time(&mut doc, 0, "a", date(10000, 1, 1))
+    let f = slate::set_date_time(&mut doc, 0, "a", date(-1, 1, 1))
+    let g = slate::set_date_time(&mut doc, 0, "a", time(24, 0, 0, 0))
+    let h = slate::set_date_time(&mut doc, 0, "a", time(0, 0, 60, 0))
+    let i = slate::set_date_time(&mut doc, 0, "a", time(0, 0, 0, 1000000000))
+    let j = slate::set_date_time(&mut doc, 0, "a", time(0, -1, 0, 0))
+    let k = slate::set_date_time(&mut doc, 0, "a", with_offset(date_time(2024, 1, 1, 0, 0, 0, 0), 1440))
+    let l = slate::set_date_time(&mut doc, 0, "a", with_offset(date_time(2024, 1, 1, 0, 0, 0, 0), -1440))
+    return a == -1 && b == -1 && c == -1 && d == -1 && e == -1 && f == -1 && g == -1 && h == -1 && i == -1 && j == -1 &&
+        k == -1 && l == -1 && slate::table_len(&doc, 0) == 0
+}
+
+fn test_build_replace_scalar() -> bool {
+    var doc = slate::new_document()
+    let a = slate::set_i64(&mut doc, 0, "v", 1)
+    let other = slate::set_i64(&mut doc, 0, "w", 2)
+    let b = slate::set_string(&mut doc, 0, "v", "text")
+    let ok1 = a == b && str_at(&doc, "v", "text") && slate::table_len(&doc, 0) == 2
+    let c = slate::set_f64(&mut doc, 0, "v", 2.5)
+    let ok2 = c == a && float_at(&doc, "v", 2.5) && slate::string_len(&doc, a) == -1
+    let d = slate::set_date_time(&mut doc, 0, "v", date(2024, 1, 2))
+    let e = slate::set_date_time(&mut doc, 0, "v", time(3, 4, 5, 0))
+    let ok3 = d == a && e == a && dt_at(&doc, "v", time(3, 4, 5, 0))
+    let f = slate::set_bool(&mut doc, 0, "v", true)
+    let ok4 = f == a && bool_at(&doc, "v", true)
+    let g = slate::set_i64(&mut doc, 0, "v", 9)
+    return ok1 && ok2 && ok3 && ok4 && g == a && built(&doc, "v = 9\nw = 2\n")
+}
+
+fn test_build_refusals() -> bool {
+    var doc = slate::new_document()
+    let t = slate::add_table(&mut doc, 0, "t")
+    let a = slate::add_array(&mut doc, 0, "a")
+    let s = slate::set_i64(&mut doc, 0, "s", 1)
+    let before = slate::table_len(&doc, 0)
+    let r1 = slate::set_i64(&mut doc, 0, "t", 1)
+    let r2 = slate::set_string(&mut doc, 0, "a", "x")
+    let r3 = slate::add_table(&mut doc, 0, "t")
+    let r4 = slate::add_table(&mut doc, 0, "s")
+    let r5 = slate::add_array(&mut doc, 0, "a")
+    let r6 = slate::set_i64(&mut doc, a, "k", 1)
+    let r7 = slate::set_i64(&mut doc, s, "k", 1)
+    let r8 = slate::set_i64(&mut doc, -1, "k", 1)
+    let r9 = slate::set_i64(&mut doc, 999, "k", 1)
+    let r10 = slate::push_i64(&mut doc, t, 1)
+    let r11 = slate::push_i64(&mut doc, s, 1)
+    let r12 = slate::push_table(&mut doc, -1)
+    let r13 = slate::push_array(&mut doc, 0)
+    let r14 = slate::add_table(&mut doc, a, "k")
+    let r15 = slate::add_array(&mut doc, -5, "k")
+    let r16 = slate::push_string(&mut doc, 999, "x")
+    let r17 = slate::push_f64(&mut doc, t, 1.0)
+    let r18 = slate::push_bool(&mut doc, t, true)
+    let r19 = slate::set_bool(&mut doc, 0, "t", true)
+    let r20 = slate::set_f64(&mut doc, 0, "a", 1.0)
+    return r1 == -1 && r2 == -1 && r3 == -1 && r4 == -1 && r5 == -1 && r6 == -1 && r7 == -1 && r8 == -1 && r9 == -1 &&
+        r10 == -1 && r11 == -1 && r12 == -1 && r13 == -1 && r14 == -1 && r15 == -1 && r16 == -1 && r17 == -1 && r18 == -1 &&
+        r19 == -1 && r20 == -1 && slate::table_len(&doc, 0) == before && built(&doc, "a = []\ns = 1\n\n[t]\n")
+}
+
+fn test_build_depth_limit() -> bool {
+    var doc = slate::new_document()
+    var table = 0
+    for i in 0..128 {
+        table = slate::add_table(&mut doc, table, "t")
+        if table < 0 {
+            return false
+        }
+    }
+    let deeper_table = slate::add_table(&mut doc, table, "t")
+    let deeper_value = slate::set_i64(&mut doc, table, "v", 1)
+    let deeper_array = slate::add_array(&mut doc, table, "a")
+    var array = slate::add_array(&mut doc, 0, "a")
+    for i in 0..127 {
+        array = slate::push_array(&mut doc, array)
+        if array < 0 {
+            return false
+        }
+    }
+    let deeper_element = slate::push_i64(&mut doc, array, 1)
+    let deeper_inner = slate::push_table(&mut doc, array)
+    var text: bytes = seq_new()
+    slate::serialize(&doc, &mut text)
+    let back = load_bytes(&text)
+    return deeper_table == -1 && deeper_value == -1 && deeper_array == -1 && deeper_element == -1 && deeper_inner == -1 &&
+        slate::equal(&doc, &back)
+}
+
+fn test_build_on_parsed_document() -> bool {
+    var doc = load("[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dependencies]\n")
+    let package = slate::get(&doc, 0, "package")
+    let deps = slate::get(&doc, 0, "dependencies")
+    let a = slate::set_string(&mut doc, package, "version", "0.2.0")
+    let b = slate::set_string(&mut doc, deps, "slate", "0.1.0")
+    let c = slate::add_array(&mut doc, package, "authors")
+    let d = slate::push_string(&mut doc, c, "A. Person")
+    return a > 0 && b > 0 && d > 0 &&
+        built(&doc, "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nauthors = [\"A. Person\"]\n\n[dependencies]\nslate = \"0.1.0\"\n")
+}
+
+fn test_build_many_keys() -> bool {
+    var doc = slate::new_document()
+    for i in 0..5000 {
+        var key: bytes = seq_new()
+        std::append_str(&mut key, "key")
+        std::append_i64_decimal(&mut key, i as i64)
+        match std::try_to_str(key) {
+            Ok(name) => {
+                if slate::set_i64(&mut doc, 0, &name, i as i64) != i + 1 {
+                    return false
+                }
+            }
+            Err(raw) => { return false }
+        }
+    }
+    var text: bytes = seq_new()
+    slate::serialize(&doc, &mut text)
+    let back = load_bytes(&text)
+    return slate::table_len(&doc, 0) == 5000 && int_at(&doc, "key4999", 4999) && int_at(&doc, "key0", 0) &&
+        slate::equal(&doc, &back) && slate::set_i64(&mut doc, 0, "key2500", -1) == 2501 && int_at(&doc, "key2500", -1) &&
+        !slate::equal(&doc, &back)
+}
+
+fn test_serialize_appends() -> bool {
+    var doc = slate::new_document()
+    let a = slate::set_i64(&mut doc, 0, "a", 1)
+    let t = slate::add_table(&mut doc, 0, "t")
+    var out = std::bytes_from_str("# header\n")
+    slate::serialize(&doc, &mut out)
+    let top = slate::new_document()
+    var only_table = slate::new_document()
+    let u = slate::add_table(&mut only_table, 0, "u")
+    var out2 = std::bytes_from_str("x")
+    slate::serialize(&only_table, &mut out2)
+    var out3 = std::bytes_from_str("keep")
+    slate::serialize(&top, &mut out3)
+    return std::bytes_eq_str(&out, "# header\na = 1\n\n[t]\n") && std::bytes_eq_str(&out2, "x[u]\n") && std::bytes_eq_str(&out3, "keep")
+}
+
+fn test_serialize_empty_array_of_tables_candidates() -> bool {
+    let doc = load("a = [{}]\nb = [{}, 1]\nc = [[{}]]\nd = []\n")
+    return writes(&doc, "b = [{}, 1]\nc = [[{}]]\nd = []\n\n[[a]]\n")
+}
+
+fn test_serialize_inline_tables_become_sections() -> bool {
+    let doc = load("point = { x = 1, y = 2 }\nz = 3\nlist = [{ a = { b = 1 } }, { a = { b = 2 } }]\n")
+    return writes(&doc, "z = 3\n\n[point]\nx = 1\ny = 2\n\n[[list]]\n\n[list.a]\nb = 1\n\n[[list]]\n\n[list.a]\nb = 2\n")
+}
+
+fn test_serialize_table() -> bool {
+    let doc = load("x = 1\n[server]\nport = 80\n[server.tls]\non = true\n[[server.peers]]\nname = \"a\"\n")
+    var out = std::bytes_from_str("> ")
+    let ok = slate::serialize_table(&doc, slate::get(&doc, 0, "server"), &mut out)
+    var whole: bytes = seq_new()
+    let root = slate::serialize_table(&doc, 0, &mut whole)
+    var none: bytes = seq_new()
+    let refused = slate::serialize_table(&doc, slate::get(&doc, 0, "x"), &mut none) || slate::serialize_table(&doc, -1, &mut none) ||
+        slate::serialize_table(&doc, slate::get_path(&doc, "server.peers"), &mut none)
+    return ok && root && !refused && len(none) == 0 && std::bytes_eq_str(&out, "> port = 80\n\n[tls]\non = true\n\n[[peers]]\nname = \"a\"\n") &&
+        writes(&doc, "x = 1\n\n[server]\nport = 80\n\n[server.tls]\non = true\n\n[[server.peers]]\nname = \"a\"\n") &&
+        std::bytes_eq_str(&whole, "x = 1\n\n[server]\nport = 80\n\n[server.tls]\non = true\n\n[[server.peers]]\nname = \"a\"\n")
+}
+
+fn value_text(doc: &Document, path: &str, want: &str) -> bool {
+    var out: bytes = seq_new()
+    if !slate::serialize_value(doc, slate::get_path(doc, path), &mut out) {
+        return false
+    }
+    if !std::bytes_eq_str(&out, want) {
+        print(&out)
+        return false
+    }
+    return true
+}
+
+fn test_serialize_value() -> bool {
+    let doc = load("s = 'a\"b'\ni = -5\nf = 2.50\nb = true\nd = 1979-05-27 07:32:00Z\na = [1, [2], {k = 'v'}]\n[t]\nx = 1\n\"y z\" = [ ]\n[t.u]\n[[t.v]]\nw = 1\n")
+    var none: bytes = seq_new()
+    let refused = slate::serialize_value(&doc, -1, &mut none) || slate::serialize_value(&doc, 10000, &mut none)
+    return value_text(&doc, "s", "\"a\\\"b\"") && value_text(&doc, "i", "-5") && value_text(&doc, "f", "2.5") &&
+        value_text(&doc, "b", "true") && value_text(&doc, "d", "1979-05-27T07:32:00Z") && value_text(&doc, "a", "[1, [2], {k = \"v\"}]") &&
+        value_text(&doc, "t", "{x = 1, \"y z\" = [], u = {}, v = [{w = 1}]}") && value_text(&doc, "", "{s = \"a\\\"b\", i = -5, f = 2.5, b = true, d = 1979-05-27T07:32:00Z, a = [1, [2], {k = \"v\"}], t = {x = 1, \"y z\" = [], u = {}, v = [{w = 1}]}}") &&
+        !refused && len(none) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Whole documents from the TOML specification and README
+// ---------------------------------------------------------------------------
+
+fn readme_example() -> bytes {
+    var t: bytes = seq_new()
+    ln(&mut t, "# This is a TOML document.")
+    ln(&mut t, "")
+    ln(&mut t, "title = \"TOML Example\"")
+    ln(&mut t, "")
+    ln(&mut t, "[owner]")
+    ln(&mut t, "name = \"Tom Preston-Werner\"")
+    ln(&mut t, "dob = 1979-05-27T07:32:00-08:00 # First class dates")
+    ln(&mut t, "")
+    ln(&mut t, "[database]")
+    ln(&mut t, "server = \"192.168.1.1\"")
+    ln(&mut t, "ports = [ 8000, 8001, 8002 ]")
+    ln(&mut t, "connection_max = 5000")
+    ln(&mut t, "enabled = true")
+    ln(&mut t, "")
+    ln(&mut t, "[servers]")
+    ln(&mut t, "")
+    ln(&mut t, "  # Indentation (tabs and/or spaces) is allowed but not required")
+    ln(&mut t, "  [servers.alpha]")
+    ln(&mut t, "  ip = \"10.0.0.1\"")
+    ln(&mut t, "  dc = \"eqdc10\"")
+    ln(&mut t, "")
+    ln(&mut t, "  [servers.beta]")
+    ln(&mut t, "  ip = \"10.0.0.2\"")
+    ln(&mut t, "  dc = \"eqdc10\"")
+    ln(&mut t, "")
+    ln(&mut t, "[clients]")
+    ln(&mut t, "data = [ [\"gamma\", \"delta\"], [1, 2] ]")
+    ln(&mut t, "")
+    ln(&mut t, "# Line breaks are OK when inside arrays")
+    ln(&mut t, "hosts = [")
+    ln(&mut t, "  \"alpha\",")
+    ln(&mut t, "  \"omega\"")
+    ln(&mut t, "]")
+    return t
+}
+
+fn test_spec_readme_example() -> bool {
+    let doc = load_bytes(&readme_example())
+    return str_at(&doc, "title", "TOML Example") && str_at(&doc, "owner.name", "Tom Preston-Werner") &&
+        dt_at(&doc, "owner.dob", with_offset(date_time(1979, 5, 27, 7, 32, 0, 0), -480)) &&
+        str_at(&doc, "database.server", "192.168.1.1") && int_at(&doc, "database.ports.2", 8002) &&
+        int_at(&doc, "database.connection_max", 5000) && bool_at(&doc, "database.enabled", true) &&
+        str_at(&doc, "servers.alpha.ip", "10.0.0.1") && str_at(&doc, "servers.beta.dc", "eqdc10") &&
+        str_at(&doc, "clients.data.0.1", "delta") && int_at(&doc, "clients.data.1.0", 1) && str_at(&doc, "clients.hosts.1", "omega") &&
+        slate::table_len(&doc, 0) == 5
+}
+
+fn test_spec_readme_example_normalised() -> bool {
+    let doc = load_bytes(&readme_example())
+    return writes(&doc, "title = \"TOML Example\"\n\n[owner]\nname = \"Tom Preston-Werner\"\ndob = 1979-05-27T07:32:00-08:00\n\n[database]\nserver = \"192.168.1.1\"\nports = [8000, 8001, 8002]\nconnection_max = 5000\nenabled = true\n\n[servers.alpha]\nip = \"10.0.0.1\"\ndc = \"eqdc10\"\n\n[servers.beta]\nip = \"10.0.0.2\"\ndc = \"eqdc10\"\n\n[clients]\ndata = [[\"gamma\", \"delta\"], [1, 2]]\nhosts = [\"alpha\", \"omega\"]\n")
+}
+
+fn test_spec_readme_example_crlf() -> bool {
+    let lf = readme_example()
+    var crlf: bytes = seq_new()
+    for c in lf {
+        if c == '\n' {
+            push(crlf, '\r')
+        }
+        push(crlf, c)
+    }
+    let a = load_bytes(&lf)
+    let b = load_bytes(&crlf)
+    return slate::equal(&a, &b) && slate::table_len(&b, 0) == 5
+}
+
+fn test_spec_keys_section() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "key = \"value\"")
+    ln(&mut t, "bare_key = \"value\"")
+    ln(&mut t, "bare-key = \"value\"")
+    ln(&mut t, "1234 = \"value\"")
+    ln(&mut t, "\"127.0.0.1\" = \"value\"")
+    ln(&mut t, "\"character encoding\" = \"value\"")
+    ln(&mut t, "\"\xca\x8e\xc7\x9d\xca\x9e\" = \"value\"")
+    ln(&mut t, "'key2' = \"value\"")
+    ln(&mut t, "'quoted \"value\"' = \"value\"")
+    ln(&mut t, "name = \"Orange\"")
+    ln(&mut t, "physical.color = \"orange\"")
+    ln(&mut t, "physical.shape = \"round\"")
+    ln(&mut t, "site.\"google.com\" = true")
+    ln(&mut t, "fruit.name = \"banana\"     # this is best practice")
+    ln(&mut t, "fruit. color = \"yellow\"    # same as fruit.color")
+    ln(&mut t, "fruit . flavor = \"banana\"   # same as fruit.flavor")
+    ln(&mut t, "3.14159 = \"pi\"")
+    let doc = load_bytes(&t)
+    return slate::table_len(&doc, 0) == 14 && str_at(&doc, "fruit.flavor", "banana") && str_at(&doc, "3.14159", "pi") &&
+        str_at(&doc, "physical.shape", "round") && str_is(&doc, slate::get(&doc, 0, "character encoding"), "value")
+}
+
+fn test_spec_strings_section() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "str = \"I'm a string. \\\"You can quote me\\\". Name\\tJos\\u00E9\\nLocation\\tSF.\"")
+    ln(&mut t, "str1 = \"\"\"")
+    ln(&mut t, "Roses are red")
+    ln(&mut t, "Violets are blue\"\"\"")
+    ln(&mut t, "str2 = \"The quick brown fox jumps over the lazy dog.\"")
+    ln(&mut t, "str3 = \"\"\"")
+    ln(&mut t, "The quick brown \\")
+    ln(&mut t, "")
+    ln(&mut t, "")
+    ln(&mut t, "  fox jumps over \\")
+    ln(&mut t, "    the lazy dog.\"\"\"")
+    ln(&mut t, "str4 = \"\"\"\\")
+    ln(&mut t, "       The quick brown \\")
+    ln(&mut t, "       fox jumps over \\")
+    ln(&mut t, "       the lazy dog.\\")
+    ln(&mut t, "       \"\"\"")
+    ln(&mut t, "str5 = \"\"\"Here are two quotation marks: \"\". Simple enough.\"\"\"")
+    ln(&mut t, "str6 = \"\"\"Here are three quotation marks: \"\"\\\".\"\"\"")
+    ln(&mut t, "str7 = \"\"\"\"This,\" she said, \"is just a pointless statement.\"\"\"\"")
+    ln(&mut t, "winpath  = 'C:\\Users\\nodejs\\templates'")
+    ln(&mut t, "winpath2 = '\\\\ServerX\\admin$\\system32\\'")
+    ln(&mut t, "quoted   = 'Tom \"Dubs\" Preston-Werner'")
+    ln(&mut t, "regex    = '<\\i\\c*\\s*>'")
+    ln(&mut t, "regex2 = '''I [dw]on't need \\d{2} apples'''")
+    ln(&mut t, "lines  = '''")
+    ln(&mut t, "The first newline is")
+    ln(&mut t, "trimmed in raw strings.")
+    ln(&mut t, "   All other whitespace")
+    ln(&mut t, "   is preserved.")
+    ln(&mut t, "'''")
+    ln(&mut t, "quot15 = '''Here are fifteen quotation marks: \"\"\"\"\"\"\"\"\"\"\"\"\"\"\"'''")
+    ln(&mut t, "apos15 = \"Here are fifteen apostrophes: '''''''''''''''\"")
+    ln(&mut t, "str8 = ''''That,' she said, 'is still pointless.''''")
+    let doc = load_bytes(&t)
+    let fox = "The quick brown fox jumps over the lazy dog."
+    return slate::table_len(&doc, 0) == 17 && str_at(&doc, "str1", "Roses are red\nViolets are blue") && str_at(&doc, "str2", &fox) &&
+        str_at(&doc, "str3", &fox) && str_at(&doc, "str4", &fox) && str_at(&doc, "str6", "Here are three quotation marks: \"\"\".") &&
+        str_at(&doc, "winpath2", "\\\\ServerX\\admin$\\system32\\") && str_at(&doc, "regex2", "I [dw]on't need \\d{2} apples") &&
+        str_at(&doc, "lines", "The first newline is\ntrimmed in raw strings.\n   All other whitespace\n   is preserved.\n") &&
+        str_at(&doc, "str8", "'That,' she said, 'is still pointless.'")
+}
+
+fn test_spec_numbers_section() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "int1 = +99")
+    ln(&mut t, "int2 = 42")
+    ln(&mut t, "int3 = 0")
+    ln(&mut t, "int4 = -17")
+    ln(&mut t, "int5 = 1_000")
+    ln(&mut t, "int6 = 5_349_221")
+    ln(&mut t, "int7 = 53_49_221  # Indian number system grouping")
+    ln(&mut t, "int8 = 1_2_3_4_5  # VALID but discouraged")
+    ln(&mut t, "hex1 = 0xDEADBEEF")
+    ln(&mut t, "hex2 = 0xdeadbeef")
+    ln(&mut t, "hex3 = 0xdead_beef")
+    ln(&mut t, "oct1 = 0o01234567")
+    ln(&mut t, "oct2 = 0o755 # useful for Unix file permissions")
+    ln(&mut t, "bin1 = 0b11010110")
+    ln(&mut t, "flt1 = +1.0")
+    ln(&mut t, "flt2 = 3.1415")
+    ln(&mut t, "flt3 = -0.01")
+    ln(&mut t, "flt4 = 5e+22")
+    ln(&mut t, "flt5 = 1e06")
+    ln(&mut t, "flt6 = -2E-2")
+    ln(&mut t, "flt7 = 6.626e-34")
+    ln(&mut t, "flt8 = 224_617.445_991_228")
+    ln(&mut t, "sf1 = inf  # positive infinity")
+    ln(&mut t, "sf2 = +inf # positive infinity")
+    ln(&mut t, "sf3 = -inf # negative infinity")
+    ln(&mut t, "sf4 = nan  # actual sNaN/qNaN encoding is implementation-specific")
+    ln(&mut t, "sf5 = +nan # same as `nan`")
+    ln(&mut t, "sf6 = -nan # valid, actual encoding is implementation-specific")
+    ln(&mut t, "bool1 = true")
+    ln(&mut t, "bool2 = false")
+    let doc = load_bytes(&t)
+    return slate::table_len(&doc, 0) == 30 && int_at(&doc, "int7", 5349221) && int_at(&doc, "hex3", 3735928559) &&
+        int_at(&doc, "oct2", 493) && int_at(&doc, "bin1", 214) && float_at(&doc, "flt4", 5.0e22) && float_at(&doc, "flt7", 6.626e-34) &&
+        float_at(&doc, "flt8", 224617.445991228) && float_at(&doc, "sf3", -1.0 / 0.0) && bool_at(&doc, "bool2", false)
+}
+
+fn test_spec_dates_section() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "odt1 = 1979-05-27T07:32:00Z")
+    ln(&mut t, "odt2 = 1979-05-27T00:32:00-07:00")
+    ln(&mut t, "odt3 = 1979-05-27T00:32:00.999999-07:00")
+    ln(&mut t, "odt4 = 1979-05-27 07:32:00Z")
+    ln(&mut t, "ldt1 = 1979-05-27T07:32:00")
+    ln(&mut t, "ldt2 = 1979-05-27T00:32:00.999999")
+    ln(&mut t, "ld1 = 1979-05-27")
+    ln(&mut t, "lt1 = 07:32:00")
+    ln(&mut t, "lt2 = 00:32:00.999999")
+    let doc = load_bytes(&t)
+    return kind_at(&doc, "odt4", Kind::OffsetDateTime) && kind_at(&doc, "ldt2", Kind::LocalDateTime) && kind_at(&doc, "ld1", Kind::LocalDate) &&
+        kind_at(&doc, "lt2", Kind::LocalTime) && dt_at(&doc, "lt2", time(0, 32, 0, 999999000)) &&
+        writes(&doc, "odt1 = 1979-05-27T07:32:00Z\nodt2 = 1979-05-27T00:32:00-07:00\nodt3 = 1979-05-27T00:32:00.999999-07:00\nodt4 = 1979-05-27T07:32:00Z\nldt1 = 1979-05-27T07:32:00\nldt2 = 1979-05-27T00:32:00.999999\nld1 = 1979-05-27\nlt1 = 07:32:00\nlt2 = 00:32:00.999999\n")
+}
+
+fn test_spec_arrays_section() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "integers = [ 1, 2, 3 ]")
+    ln(&mut t, "colors = [ \"red\", \"yellow\", \"green\" ]")
+    ln(&mut t, "nested_arrays_of_ints = [ [ 1, 2 ], [3, 4, 5] ]")
+    ln(&mut t, "nested_mixed_array = [ [ 1, 2 ], [\"a\", \"b\", \"c\"] ]")
+    ln(&mut t, "string_array = [ \"all\", 'strings', \"\"\"are the same\"\"\", '''type''' ]")
+    ln(&mut t, "")
+    ln(&mut t, "# Mixed-type arrays are allowed")
+    ln(&mut t, "numbers = [ 0.1, 0.2, 0.5, 1, 2, 5 ]")
+    ln(&mut t, "contributors = [")
+    ln(&mut t, "  \"Foo Bar <foo@example.com>\",")
+    ln(&mut t, "  { name = \"Baz Qux\", email = \"bazqux@example.com\", url = \"https://example.com/bazqux\" }")
+    ln(&mut t, "]")
+    ln(&mut t, "integers2 = [")
+    ln(&mut t, "  1, 2, 3")
+    ln(&mut t, "]")
+    ln(&mut t, "")
+    ln(&mut t, "integers3 = [")
+    ln(&mut t, "  1,")
+    ln(&mut t, "  2, # this is ok")
+    ln(&mut t, "]")
+    let doc = load_bytes(&t)
+    return slate::table_len(&doc, 0) == 9 && str_at(&doc, "contributors.1.email", "bazqux@example.com") &&
+        str_at(&doc, "contributors.0", "Foo Bar <foo@example.com>") && int_at(&doc, "integers3.1", 2) &&
+        slate::array_len(&doc, slate::get(&doc, 0, "integers3")) == 2 && str_at(&doc, "string_array.3", "type")
+}
+
+fn test_spec_tables_section() -> bool {
+    var t: bytes = seq_new()
+    ln(&mut t, "[table-1]")
+    ln(&mut t, "key1 = \"some string\"")
+    ln(&mut t, "key2 = 123")
+    ln(&mut t, "")
+    ln(&mut t, "[table-2]")
+    ln(&mut t, "key1 = \"another string\"")
+    ln(&mut t, "key2 = 456")
+    ln(&mut t, "")
+    ln(&mut t, "[dog.\"tater.man\"]")
+    ln(&mut t, "type.name = \"pug\"")
+    ln(&mut t, "")
+    ln(&mut t, "[a.b.c]            # this is best practice")
+    ln(&mut t, "[ d.e.f ]          # same as [d.e.f]")
+    ln(&mut t, "[ g .  h  . i ]    # same as [g.h.i]")
+    ln(&mut t, "[ j . \"\xca\x9e\" . 'l' ]  # same as [j.\"\xca\x9e\".'l']")
+    ln(&mut t, "")
+    ln(&mut t, "[x.y.z.w] # for this to work")
+    ln(&mut t, "[x] # defining a super-table afterward is ok")
+    ln(&mut t, "")
+    ln(&mut t, "[fruit.apple]")
+    ln(&mut t, "[animal]")
+    ln(&mut t, "[fruit.orange]")
+    ln(&mut t, "")
+    ln(&mut t, "[fruit2]")
+    ln(&mut t, "apple.color = \"red\"")
+    ln(&mut t, "apple.taste.sweet = true")
+    ln(&mut t, "[fruit2.apple.texture]  # you can add sub-tables")
+    ln(&mut t, "smooth = true")
+    let doc = load_bytes(&t)
+    return slate::table_len(&doc, 0) == 11 && kind_at(&doc, "d.e.f", Kind::Table) && kind_at(&doc, "x.y.z.w", Kind::Table) &&
+        bool_at(&doc, "fruit2.apple.texture.smooth", true) && bool_at(&doc, "fruit2.apple.taste.sweet", true) &&
+        int_at(&doc, "table-2.key2", 456)
+}
+
+fn test_spec_top_level_table() -> bool {
+    let doc = load("# Top-level table begins.\nname = \"Fido\"\nbreed = \"pug\"\n\n# Top-level table ends.\n[owner]\nname = \"Regina Dogman\"\nmember_since = 1999-08-04\n")
+    return str_at(&doc, "name", "Fido") && str_at(&doc, "owner.name", "Regina Dogman") && dt_at(&doc, "owner.member_since", date(1999, 8, 4))
+}
+
+fn test_spec_inline_tables_section() -> bool {
+    let a = load("name = { first = \"Tom\", last = \"Preston-Werner\" }\npoint = { x = 1, y = 2 }\nanimal = { type.name = \"pug\" }\n")
+    let b = load("[name]\nfirst = \"Tom\"\nlast = \"Preston-Werner\"\n\n[point]\nx = 1\ny = 2\n\n[animal]\ntype.name = \"pug\"\n")
+    return slate::equal(&a, &b) &&
+        bad("[product]\ntype = { name = \"Nail\" }\ntype.edible = false  # INVALID\n", ErrorKind::ImmutableTable, 3) &&
+        bad("[product]\ntype.name = \"Nail\"\ntype = { edible = false }  # INVALID\n", ErrorKind::DuplicateKey, 3)
+}
+
+fn test_spec_array_of_tables_with_inline() -> bool {
+    let doc = load("points = [ { x = 1, y = 2, z = 3 },\n           { x = 7, y = 8, z = 9 },\n           { x = 2, y = 4, z = 8 } ]\n")
+    let same_doc = load("[[points]]\nx = 1\ny = 2\nz = 3\n[[points]]\nx = 7\ny = 8\nz = 9\n[[points]]\nx = 2\ny = 4\nz = 8\n")
+    return slate::equal(&doc, &same_doc)
+}
+
+fn cargo_manifest() -> bytes {
+    var t: bytes = seq_new()
+    ln(&mut t, "[package]")
+    ln(&mut t, "name = \"example-crate\"")
+    ln(&mut t, "version = \"1.4.2\"")
+    ln(&mut t, "edition = \"2021\"")
+    ln(&mut t, "authors = [\"Ada Example <ada@example.com>\", \"Bo Sample <bo@example.com>\"]")
+    ln(&mut t, "description = \"\"\"")
+    ln(&mut t, "A crate that exists \\")
+    ln(&mut t, "    only as a test document.\"\"\"")
+    ln(&mut t, "license = \"MIT OR Apache-2.0\"")
+    ln(&mut t, "rust-version = \"1.70\"")
+    ln(&mut t, "include = [")
+    ln(&mut t, "    \"src/**/*.rs\",   # sources")
+    ln(&mut t, "    \"Cargo.toml\",")
+    ln(&mut t, "]")
+    ln(&mut t, "")
+    ln(&mut t, "[lib]")
+    ln(&mut t, "path = \"src/lib.rs\"")
+    ln(&mut t, "doctest = false")
+    ln(&mut t, "")
+    ln(&mut t, "[[bin]]")
+    ln(&mut t, "name = \"tool\"")
+    ln(&mut t, "path = \"src/bin/tool.rs\"")
+    ln(&mut t, "required-features = [\"cli\"]")
+    ln(&mut t, "")
+    ln(&mut t, "[[bin]]")
+    ln(&mut t, "name = \"helper\"")
+    ln(&mut t, "path = 'src\\bin\\helper.rs'")
+    ln(&mut t, "")
+    ln(&mut t, "[dependencies]")
+    ln(&mut t, "serde = { version = \"1.0\", features = [\"derive\"], optional = true }")
+    ln(&mut t, "log = \"0.4\"")
+    ln(&mut t, "rand = { version = \"0.8\", default-features = false }")
+    ln(&mut t, "")
+    ln(&mut t, "[dependencies.tokio]")
+    ln(&mut t, "version = \"1\"")
+    ln(&mut t, "features = [\"rt\", \"net\", \"macros\"]")
+    ln(&mut t, "")
+    ln(&mut t, "[target.'cfg(windows)'.dependencies]")
+    ln(&mut t, "winapi = { version = \"0.3\", features = [\"winuser\"] }")
+    ln(&mut t, "")
+    ln(&mut t, "[target.\"cfg(unix)\".dependencies]")
+    ln(&mut t, "libc = \"0.2\"")
+    ln(&mut t, "")
+    ln(&mut t, "[features]")
+    ln(&mut t, "default = [\"cli\"]")
+    ln(&mut t, "cli = [\"dep:serde\"]")
+    ln(&mut t, "")
+    ln(&mut t, "[profile.release]")
+    ln(&mut t, "opt-level = 3")
+    ln(&mut t, "lto = \"thin\"")
+    ln(&mut t, "debug = false")
+    ln(&mut t, "codegen-units = 1")
+    ln(&mut t, "overflow-checks = true")
+    ln(&mut t, "")
+    ln(&mut t, "[profile.release.package.\"*\"]")
+    ln(&mut t, "opt-level = 0x2")
+    ln(&mut t, "")
+    ln(&mut t, "[package.metadata.docs]")
+    ln(&mut t, "built = 2024-03-09T12:30:45.5+01:00")
+    ln(&mut t, "ratio = 6.25e-1")
+    ln(&mut t, "targets = [[\"x86_64\", 64], [\"wasm32\", 32]]")
+    return t
+}
+
+fn test_whole_cargo_manifest() -> bool {
+    let doc = load_bytes(&cargo_manifest())
+    let target = slate::get(&doc, 0, "target")
+    let windows = slate::get(&doc, target, "cfg(windows)")
+    let star = slate::get(&doc, slate::get_path(&doc, "profile.release.package"), "*")
+    var built_at = date_time(2024, 3, 9, 12, 30, 45, 500000000)
+    return str_at(&doc, "package.name", "example-crate") && str_at(&doc, "package.description", "A crate that exists only as a test document.") &&
+        str_at(&doc, "package.include.1", "Cargo.toml") && str_at(&doc, "bin.1.path", "src\\bin\\helper.rs") &&
+        str_at(&doc, "bin.0.required-features.0", "cli") && bool_at(&doc, "dependencies.serde.optional", true) &&
+        str_at(&doc, "dependencies.tokio.features.2", "macros") &&
+        str_is(&doc, slate::get_path_from(&doc, windows, "dependencies.winapi.features.0"), "winuser") &&
+        int_at(&doc, "profile.release.opt-level", 3) && id_int(&doc, slate::get(&doc, star, "opt-level"), 2) &&
+        dt_at(&doc, "package.metadata.docs.built", with_offset(built_at, 60)) && float_at(&doc, "package.metadata.docs.ratio", 0.625) &&
+        int_at(&doc, "package.metadata.docs.targets.1.1", 32) && slate::i64_or(&doc, "profile.release.codegen-units", 16) == 1 &&
+        slate::bool_or(&doc, "lib.doctest", true) == false
+}
+
+// ---------------------------------------------------------------------------
+// Robustness: truncation and corruption never trap or hang
+// ---------------------------------------------------------------------------
+
+// A document that uses every construct, for cutting up.
+fn everything() -> bytes {
+    var t = cargo_manifest()
+    std::append_bytes(&mut t, &readme_example())
+    ln(&mut t, "[misc]")
+    ln(&mut t, "esc = \"\\b\\t\\n\\f\\r\\\"\\\\\\u00E9\\U0001F600\"")
+    ln(&mut t, "ml = \"\"\"")
+    ln(&mut t, "a \"\"quoted\"\" line \\")
+    ln(&mut t, "   continued\"\"\"\"\"")
+    ln(&mut t, "lit = '''")
+    ln(&mut t, "raw ''text'' here'''''")
+    ln(&mut t, "nums = [0xFF, 0o17, 0b101, -1_000, +2.5e-3, inf, -inf, nan]")
+    ln(&mut t, "dates = [1979-05-27, 07:32:00.25, 1979-05-27 07:32:00, 1979-05-27T07:32:00-07:00]")
+    ln(&mut t, "nest = { a.b = [ { c = {} }, [ [ ] ] ], \"q k\" = 'v' }")
+    ln(&mut t, "\"quoted key\".'lit key'.bare = true")
+    ln(&mut t, "[[misc.rows]]")
+    ln(&mut t, "id = 1")
+    ln(&mut t, "[misc.rows.sub]")
+    ln(&mut t, "x = \"\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\" # \xc3\xa9")
+    ln(&mut t, "[[misc.rows]]")
+    ln(&mut t, "id = 2")
+    return t
+}
+
+fn test_everything_document_is_valid() -> bool {
+    let doc = load_bytes(&everything())
+    return int_at(&doc, "misc.rows.1.id", 2) && str_at(&doc, "misc.ml", "a \"\"quoted\"\" line continued\"\"") &&
+        str_at(&doc, "misc.lit", "raw ''text'' here''") && int_at(&doc, "misc.nums.3", -1000) && kind_at(&doc, "misc.nest.a.b.1.0", Kind::Array) &&
+        bool_at(&doc, "misc.quoted key.lit key.bare", true) && str_at(&doc, "misc.esc", "\x08\t\n\x0c\r\"\\\xc3\xa9\xf0\x9f\x98\x80")
+}
+
+// Parse every prefix of the document whose length is in from..to. Each must
+// be Ok or an error whose position lies in the prefix.
+fn prefixes_are_safe(doc: &bytes, from: i32, to: i32) -> bool {
+    var oks = 0
+    var end = to
+    if end > len(doc) + 1 {
+        end = len(doc) + 1
+    }
+    for n in from..end {
+        match slate::parse(doc[0:n]) {
+            Ok(d) => { oks += 1 }
+            Err(e) => {
+                if e.offset < 0 || e.offset > n || e.line < 1 || e.column < 1 {
+                    print(n)
+                    return false
+                }
+            }
+        }
+    }
+    return oks > 0
+}
+
+fn test_truncation_first_part() -> bool {
+    let doc = everything()
+    return len(doc) > 2000 && prefixes_are_safe(&doc, 0, 1000)
+}
+
+fn test_truncation_second_part() -> bool {
+    let doc = everything()
+    return prefixes_are_safe(&doc, 1000, 2000)
+}
+
+fn test_truncation_last_part() -> bool {
+    let doc = everything()
+    return prefixes_are_safe(&doc, 2000, 100000)
+}
+
+fn test_truncation_crlf() -> bool {
+    let lf = everything()
+    var crlf: bytes = seq_new()
+    for c in lf {
+        if c == '\n' {
+            push(crlf, '\r')
+        }
+        push(crlf, c)
+    }
+    let whole = load_bytes(&crlf)
+    return slate::equal(&whole, &load_bytes(&lf)) && prefixes_are_safe(&crlf, 0, 100000)
+}
+
+// Replace each byte in turn with `c`. Every result must parse or fail
+// cleanly; what matters is that nothing traps.
+fn corruption_is_safe(c: u8) -> bool {
+    var doc = everything()
+    let n = len(doc)
+    var errors = 0
+    for i in 0..n {
+        let old = doc[i]
+        doc[i] = c
+        match slate::parse(&doc) {
+            Ok(d) => { }
+            Err(e) => {
+                errors += 1
+                if e.offset < 0 || e.offset > n {
+                    return false
+                }
+            }
+        }
+        doc[i] = old
+    }
+    return errors > 0
+}
+
+fn test_corruption_quote() -> bool {
+    return corruption_is_safe('"')
+}
+
+fn test_corruption_apostrophe() -> bool {
+    return corruption_is_safe('\'')
+}
+
+fn test_corruption_brackets() -> bool {
+    return corruption_is_safe('[') && corruption_is_safe(']')
+}
+
+fn test_corruption_braces() -> bool {
+    return corruption_is_safe('{') && corruption_is_safe('}')
+}
+
+fn test_corruption_backslash_and_newline() -> bool {
+    return corruption_is_safe('\\') && corruption_is_safe('\n')
+}
+
+fn test_corruption_punctuation() -> bool {
+    return corruption_is_safe('.') && corruption_is_safe('=') && corruption_is_safe(',')
+}
+
+fn test_corruption_digits_and_signs() -> bool {
+    return corruption_is_safe('0') && corruption_is_safe('-') && corruption_is_safe(':')
+}
+
+fn test_corruption_bytes() -> bool {
+    return corruption_is_safe(0) && corruption_is_safe(255) && corruption_is_safe('\r')
+}
+
+// Deterministic pseudo-random documents made of TOML's punctuation.
+fn test_random_token_soup() -> bool {
+    let alphabet = "[]{}=.,\"'#\n \\-+:_0123456789aeTZxinf"
+    var seed: i64 = 12345
+    var parsed = 0
+    for round in 0..3000 {
+        var doc: bytes = seq_new()
+        seed = (seed * 1103515245 + 12345) & 2147483647
+        let size = (seed >> 8) % 40
+        for i in 0..size {
+            seed = (seed * 1103515245 + 12345) & 2147483647
+            push(doc, alphabet[(seed >> 8) % (len(alphabet) as i64)])
+        }
+        match slate::parse(&doc) {
+            Ok(d) => {
+                parsed += 1
+                var text: bytes = seq_new()
+                slate::serialize(&d, &mut text)
+                match slate::parse(&text) {
+                    Ok(again) => {
+                        if !slate::equal(&d, &again) {
+                            print(&doc)
+                            return false
+                        }
+                    }
+                    Err(e) => {
+                        print(&doc)
+                        return false
+                    }
+                }
+            }
+            Err(e) => {
+                if e.offset < 0 || e.offset > len(doc) {
+                    return false
+                }
+            }
+        }
+    }
+    return parsed > 0
+}

@@ -1,0 +1,11 @@
+name:slate
+version:0.1.0
+description:A strict TOML v1.0.0 parser and writer: documents as an arena of typed nodes, typed errors with line and column, dotted-path lookups with defaults, and round-trip serialization.
+license:MIT OR Apache-2.0
+category:serialization
+keyword:toml
+keyword:parser
+keyword:config
+keyword:configuration
+keyword:serialization
+keyword:writer

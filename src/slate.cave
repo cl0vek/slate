@@ -1,0 +1,2441 @@
+// Slate — a TOML v1.0.0 parser and writer for Cave.
+//
+// `parse` reads a whole TOML document (https://toml.io/en/v1.0.0) into a
+// `Document`: an arena of nodes. A node is a string, integer, float, boolean,
+// one of the four date/time types, an array or a table, and is named by an
+// `i32` id. The root table is id 0. Every accessor takes the document and an
+// id, so nothing borrows from anything else:
+//
+//     match slate::parse(&text) {
+//         Ok(doc) => { let port = slate::i64_or(&doc, "server.port", 8080) }
+//         Err(e) => { /* e.kind, e.line, e.column, e.offset */ }
+//     }
+//
+// The same `Document` can be built or changed with `set_i64`, `add_table`,
+// `push_string` and the like, and written back as TOML with `serialize`.
+//
+// Rules that hold for every function here:
+//   - No input makes a function trap. A malformed document is an `Err` with
+//     a kind and a position. An id that names no node (including -1, which
+//     `get` returns for a missing key) is accepted everywhere and reads as
+//     "absent": `Kind::Missing`, `None`, `false`, 0 or -1.
+//   - Parsing takes time linear in the input, given that key hashes spread
+//     (keys are found through a hash index using FNV-1a, which is not keyed:
+//     a document built to collide can make key lookups in one table slow).
+//   - Nesting is limited to `max_depth()` levels and input to
+//     `max_input_len()` bytes, so recursion here is bounded.
+//   - Offsets, lengths and ids are `i32`, as `len` is.
+//
+// What the parser accepts beyond the letter of TOML 1.0.0: a UTF-8 byte
+// order mark at the very start of the input is skipped. Nothing else.
+//
+// Choices where the specification leaves room:
+//   - A CRLF inside a multi-line string is stored as a single LF.
+//   - Second 60 (a leap second) is accepted only when the minute is 59.
+//   - Fractional seconds beyond nine digits are truncated to nanoseconds.
+//   - A float too large for an `f64` is an error (`FloatOutOfRange`), not
+//     infinity. One too small becomes zero. Floats are correctly rounded
+//     (`std::parse_f64`).
+//   - A dotted key may add to a table that so far exists only as the parent
+//     in a header (`[a.b]`, then `[a]` with `b.c = 1`), as the reference
+//     implementations allow; that table then counts as defined.
+
+use std::Option
+use std::Result
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+/// The type of a node. `Missing` is what `kind` reports for an id that names no node, such as the -1 from a failed `get`.
+pub enum Kind {
+    Missing,
+    String,
+    Integer,
+    Float,
+    Boolean,
+    OffsetDateTime,
+    LocalDateTime,
+    LocalDate,
+    LocalTime,
+    Array,
+    Table,
+}
+
+/// Why `parse` rejected a document.
+///   - `TooLarge`: the input is longer than `max_input_len()` bytes;
+///   - `InvalidUtf8`: a byte sequence that is not UTF-8;
+///   - `ControlCharacter`: a control character TOML forbids (U+0000 to
+///     U+0008, U+000A to U+001F and U+007F outside their allowed places; a
+///     carriage return not followed by a line feed);
+///   - `UnexpectedEnd`: the input ends inside a key, value, array, inline
+///     table or header;
+///   - `UnexpectedCharacter`: a character that cannot appear where it is:
+///     text after a value, a missing `=`, `,` or `]`, a newline or a
+///     trailing comma in an inline table;
+///   - `InvalidKey`: a key is missing or starts with a character a key
+///     cannot contain, or is a multi-line string;
+///   - `InvalidValue`: a value is missing or is not any TOML value;
+///   - `UnterminatedString`: a string is not closed before the end of its
+///     line (or, for a multi-line string, the end of the input); the
+///     position is the opening quote;
+///   - `InvalidEscape`: an unknown backslash escape, too few hex digits, or
+///     a `\u`/`\U` value that is not a Unicode scalar value;
+///   - `InvalidNumber`: a malformed integer or float (leading zero,
+///     misplaced underscore, missing digits, a sign on a hex, octal or
+///     binary integer);
+///   - `IntegerOutOfRange`: an integer that does not fit in an `i64`;
+///   - `FloatOutOfRange`: a float too large to be a finite `f64`;
+///   - `InvalidDateTime`: a malformed date or time, or a field out of
+///     range (month 13, 30 February, hour 24);
+///   - `DuplicateKey`: a key is given a value twice, or a header names a
+///     key that already holds a value that is not a table;
+///   - `DuplicateTable`: a table is defined twice, or a dotted key reaches
+///     into a table defined by a header;
+///   - `NotATable`: a dotted key or header passes through a key whose value
+///     is not a table;
+///   - `ImmutableTable`: a dotted key or header would add to an inline
+///     table;
+///   - `StaticArray`: a header would add to an array written as a value
+///     (`a = [...]`);
+///   - `TooDeep`: nesting deeper than `max_depth()`.
+pub enum ErrorKind {
+    TooLarge,
+    InvalidUtf8,
+    ControlCharacter,
+    UnexpectedEnd,
+    UnexpectedCharacter,
+    InvalidKey,
+    InvalidValue,
+    UnterminatedString,
+    InvalidEscape,
+    InvalidNumber,
+    IntegerOutOfRange,
+    FloatOutOfRange,
+    InvalidDateTime,
+    DuplicateKey,
+    DuplicateTable,
+    NotATable,
+    ImmutableTable,
+    StaticArray,
+    TooDeep,
+}
+
+/// A parse error: its kind, the 1-based line, the 1-based column counted in bytes, and the 0-based byte offset in the input. At the end of the input the offset is the input's length.
+pub struct ParseError {
+    kind: ErrorKind,
+    line: i32,
+    column: i32,
+    offset: i32,
+}
+
+/// A date, a time, or both, with an optional UTC offset. `has_date`, `has_time` and `has_offset` say which parts are present; absent parts are zero. `offset_minutes` is the offset from UTC in minutes (`-07:00` is -420, `Z` is 0).
+pub struct DateTime {
+    year: i32,
+    month: i32,
+    day: i32,
+    hour: i32,
+    minute: i32,
+    second: i32,
+    nanosecond: i32,
+    offset_minutes: i32,
+    has_date: bool,
+    has_time: bool,
+    has_offset: bool,
+}
+
+/// One value in a `Document`. Read nodes through the accessor functions; the fields are an implementation detail and may change.
+pub struct Node {
+    kind: Kind,
+    key: bytes,
+    text: bytes,
+    kids: [i32],
+    ival: i64,
+    fval: f64,
+    parent: i32,
+    depth: i32,
+    state: i32,
+}
+
+/// A TOML document: every node, with the root table at id 0. Build one with `parse` or `new_document`; read and change it through the functions of this module, not through its fields.
+pub struct Document {
+    nodes: [Node],
+    dates: [DateTime],
+    slots: [i32],
+    used: i32,
+}
+
+// ---------------------------------------------------------------------------
+// Limits
+// ---------------------------------------------------------------------------
+
+/// The deepest nesting a document may have: 128. The root table is at depth 0 and each table or array adds one for its members, whether written inline, as a dotted key or in a header.
+pub fn max_depth() -> i32 {
+    return 128
+}
+
+/// The longest input `parse` accepts: 67108864 bytes (64 MiB). A parsed document holds about 110 bytes per value plus its keys and strings, so input made of very short values needs many times its own size in memory.
+pub fn max_input_len() -> i32 {
+    return 67108864
+}
+
+/// The most nodes a document may hold: 67108864. `parse` cannot reach this (a value takes at least two bytes of input); the functions that add nodes return -1 at the limit.
+pub fn max_nodes() -> i32 {
+    return 67108864
+}
+
+// ---------------------------------------------------------------------------
+// The arena and its key index
+// ---------------------------------------------------------------------------
+
+// How a table or array came to be, which decides what may still be added to
+// it while parsing. Scalars, and everything built through the writer
+// functions, are `st_plain`.
+fn st_plain() -> i32 { return 0 }
+// A table that exists only as a parent named in a header: `a` in `[a.b]`.
+fn st_implicit() -> i32 { return 1 }
+// A table defined by its own header, or an element of an array of tables.
+fn st_header() -> i32 { return 2 }
+// A table created by a dotted key.
+fn st_dotted() -> i32 { return 3 }
+// An inline table.
+fn st_inline() -> i32 { return 4 }
+// An array of tables, created by `[[name]]`.
+fn st_tables() -> i32 { return 5 }
+
+fn kind_code(k: Kind) -> i32 {
+    match k {
+        Missing => { return 0 }
+        String => { return 1 }
+        Integer => { return 2 }
+        Float => { return 3 }
+        Boolean => { return 4 }
+        OffsetDateTime => { return 5 }
+        LocalDateTime => { return 6 }
+        LocalDate => { return 7 }
+        LocalTime => { return 8 }
+        Array => { return 9 }
+        Table => { return 10 }
+    }
+}
+
+fn valid(doc: &Document, id: i32) -> bool {
+    return id >= 0 && id < len(doc.nodes)
+}
+
+// The kind code of a node, or 0 for an id that names none.
+fn code_of(doc: &Document, id: i32) -> i32 {
+    if !valid(doc, id) {
+        return 0
+    }
+    return kind_code(doc.nodes[id].kind)
+}
+
+fn is_table(doc: &Document, id: i32) -> bool {
+    return code_of(doc, id) == 10
+}
+
+fn is_array(doc: &Document, id: i32) -> bool {
+    return code_of(doc, id) == 9
+}
+
+fn is_date_code(code: i32) -> bool {
+    return code >= 5 && code <= 8
+}
+
+fn mix(h: i64, b: i64) -> i64 {
+    return ((h ^ b) * 16777619) & 4294967295
+}
+
+// FNV-1a over the parent id, giving the start of a key's hash.
+fn hash_parent(parent: i32) -> i64 {
+    var h: i64 = 2166136261
+    var p = parent as i64
+    for i in 0..4 {
+        h = mix(h, p & 255)
+        p = p >> 8
+    }
+    return h
+}
+
+fn hash_key(parent: i32, key: &[u8]) -> i64 {
+    var h = hash_parent(parent)
+    for b in key {
+        h = mix(h, b as i64)
+    }
+    return h
+}
+
+// The member of table `parent` whose key is `key`, or -1.
+fn find_child(doc: &Document, parent: i32, key: &[u8]) -> i32 {
+    let cap = len(doc.slots)
+    if cap == 0 {
+        return -1
+    }
+    var s = (hash_key(parent, key) & ((cap - 1) as i64)) as i32
+    while true {
+        let id = doc.slots[s]
+        if id < 0 {
+            return -1
+        }
+        if doc.nodes[id].parent == parent {
+            let n = &doc.nodes[id]
+            if std::bytes_eq(&n.key, key) {
+                return id
+            }
+        }
+        s = (s + 1) & (cap - 1)
+    }
+    return -1
+}
+
+fn key_is(n: &Node, text: &str, from: i32, to: i32) -> bool {
+    if len(n.key) != to - from {
+        return false
+    }
+    for i in from..to {
+        if n.key[i - from] != text[i] {
+            return false
+        }
+    }
+    return true
+}
+
+// `find_child` for a key held as the bytes `from..to` of a `str`.
+fn find_child_str(doc: &Document, parent: i32, text: &str, from: i32, to: i32) -> i32 {
+    let cap = len(doc.slots)
+    if cap == 0 {
+        return -1
+    }
+    var h = hash_parent(parent)
+    for i in from..to {
+        h = mix(h, text[i] as i64)
+    }
+    var s = (h & ((cap - 1) as i64)) as i32
+    while true {
+        let id = doc.slots[s]
+        if id < 0 {
+            return -1
+        }
+        if doc.nodes[id].parent == parent {
+            if key_is(&doc.nodes[id], text, from, to) {
+                return id
+            }
+        }
+        s = (s + 1) & (cap - 1)
+    }
+    return -1
+}
+
+fn slot_put(slots: &mut [i32], h: i64, id: i32) {
+    let cap = len(slots)
+    var s = (h & ((cap - 1) as i64)) as i32
+    while slots[s] >= 0 {
+        s = (s + 1) & (cap - 1)
+    }
+    slots[s] = id
+}
+
+fn node_hash(doc: &Document, id: i32) -> i64 {
+    let n = &doc.nodes[id]
+    return hash_key(n.parent, &n.key)
+}
+
+// Enter table member `id` in the key index, doubling the index first when it
+// would be more than half full.
+fn index_insert(doc: &mut Document, id: i32) {
+    let cap = len(doc.slots)
+    if (doc.used + 1) * 2 > cap {
+        var bigger = 16
+        if cap > 0 {
+            bigger = cap * 2
+        }
+        var fresh: [i32] = seq_new()
+        for i in 0..bigger {
+            push(fresh, -1)
+        }
+        for i in 1..len(doc.nodes) {
+            if i != id && is_table(doc, doc.nodes[i].parent) {
+                slot_put(&mut fresh, node_hash(doc, i), i)
+            }
+        }
+        doc.slots = fresh
+    }
+    let h = node_hash(doc, id)
+    slot_put(&mut doc.slots, h, id)
+    doc.used = doc.used + 1
+}
+
+// Whether `parent` may be given another member.
+fn room(doc: &Document, parent: i32) -> bool {
+    return doc.nodes[parent].depth < max_depth() && len(doc.nodes) < max_nodes()
+}
+
+// Append a node to the arena as the last member of `parent` (-1 for the
+// root). The caller has checked `room`.
+fn new_node(doc: &mut Document, kind: Kind, parent: i32, key: &[u8], state: i32) -> i32 {
+    let id = len(doc.nodes)
+    var depth = 0
+    if parent >= 0 {
+        depth = doc.nodes[parent].depth + 1
+    }
+    push(doc.nodes, Node {
+        kind: kind,
+        key: std::clone_bytes(key),
+        text: seq_new(),
+        kids: seq_new(),
+        ival: 0,
+        fval: 0.0,
+        parent: parent,
+        depth: depth,
+        state: state,
+    })
+    if parent >= 0 {
+        let keyed = is_table(doc, parent)
+        {
+            let pn = &mut doc.nodes[parent]
+            push(pn.kids, id)
+        }
+        if keyed {
+            index_insert(doc, id)
+        }
+    }
+    return id
+}
+
+fn child_count(doc: &Document, id: i32) -> i32 {
+    let n = &doc.nodes[id]
+    return len(n.kids)
+}
+
+fn child_at(doc: &Document, id: i32, i: i32) -> i32 {
+    let n = &doc.nodes[id]
+    return n.kids[i]
+}
+
+fn no_date() -> DateTime {
+    return DateTime {
+        year: 0, month: 0, day: 0, hour: 0, minute: 0, second: 0, nanosecond: 0,
+        offset_minutes: 0, has_date: false, has_time: false, has_offset: false,
+    }
+}
+
+/// A new document holding only an empty root table (id 0).
+pub fn new_document() -> Document {
+    var doc = Document { nodes: seq_new(), dates: seq_new(), slots: seq_new(), used: 0 }
+    var none: bytes = seq_new()
+    let root = new_node(&mut doc, Kind::Table, -1, &none, st_plain())
+    return doc
+}
+
+// ---------------------------------------------------------------------------
+// Parser: characters
+// ---------------------------------------------------------------------------
+
+struct Parser {
+    pos: i32,
+    kind: ErrorKind,
+    at: i32,
+    // The key part read last: the input bytes key_s..key_e, or `scratch`
+    // when it was a basic string (which may hold escapes).
+    key_s: i32,
+    key_e: i32,
+    key_decoded: bool,
+    scratch: bytes,
+}
+
+fn fail(p: &mut Parser, kind: ErrorKind, at: i32) -> bool {
+    p.kind = kind
+    p.at = at
+    return false
+}
+
+fn fail_here(p: &mut Parser, kind: ErrorKind) -> bool {
+    let at = p.pos
+    return fail(p, kind, at)
+}
+
+fn is_ws(c: u8) -> bool {
+    return c == ' ' || c == '\t'
+}
+
+fn is_digit(c: u8) -> bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_bare(c: u8) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || is_digit(c) || c == '_' || c == '-'
+}
+
+// A character of a number, date, time or keyword.
+fn is_token(c: u8) -> bool {
+    return is_bare(c) || c == '+' || c == '.' || c == ':'
+}
+
+// The value of `c` as a digit in `radix` (2, 8, 10 or 16), or -1.
+fn digit_value(c: u8, radix: i64) -> i64 {
+    var v: i64 = -1
+    if is_digit(c) {
+        v = (c - '0') as i64
+    } else if c >= 'a' && c <= 'f' {
+        v = (c - 'a') as i64 + 10
+    } else if c >= 'A' && c <= 'F' {
+        v = (c - 'A') as i64 + 10
+    }
+    if v >= radix {
+        return -1
+    }
+    return v
+}
+
+fn is_cont(c: u8) -> bool {
+    return c >= 128 && c <= 191
+}
+
+// The length of the UTF-8 sequence starting at `i`, or 0 when the bytes
+// there are not one (a stray continuation byte, an overlong form, a
+// surrogate, a value above U+10FFFF, or a sequence cut short).
+fn utf8_len(input: &[u8], i: i32) -> i32 {
+    let n = len(input)
+    let c = input[i]
+    if c < 128 {
+        return 1
+    }
+    if c < 194 {
+        return 0
+    }
+    if c < 224 {
+        if i + 1 < n && is_cont(input[i + 1]) {
+            return 2
+        }
+        return 0
+    }
+    if c < 240 {
+        if i + 2 >= n || !is_cont(input[i + 1]) || !is_cont(input[i + 2]) {
+            return 0
+        }
+        if (c == 224 && input[i + 1] < 160) || (c == 237 && input[i + 1] > 159) {
+            return 0
+        }
+        return 3
+    }
+    if c < 245 {
+        if i + 3 >= n || !is_cont(input[i + 1]) || !is_cont(input[i + 2]) || !is_cont(input[i + 3]) {
+            return 0
+        }
+        if (c == 240 && input[i + 1] < 144) || (c == 244 && input[i + 1] > 143) {
+            return 0
+        }
+        return 4
+    }
+    return 0
+}
+
+// The length of the newline at `i`: 1 for LF, 2 for CRLF, else 0.
+fn newline_len(input: &[u8], i: i32) -> i32 {
+    let n = len(input)
+    if i < n && input[i] == '\n' {
+        return 1
+    }
+    if i + 1 < n && input[i] == '\r' && input[i + 1] == '\n' {
+        return 2
+    }
+    return 0
+}
+
+// Fail at `at`, where something else was expected. The kind is `otherwise`
+// unless a more basic problem is there: the end of the input, a forbidden
+// control character, or bytes that are not UTF-8.
+fn unexpected(input: &[u8], p: &mut Parser, at: i32, otherwise: ErrorKind) -> bool {
+    if at >= len(input) {
+        return fail(p, ErrorKind::UnexpectedEnd, len(input))
+    }
+    let c = input[at]
+    if c == 127 || (c < 32 && c != '\t' && newline_len(input, at) == 0) {
+        return fail(p, ErrorKind::ControlCharacter, at)
+    }
+    if c >= 128 && utf8_len(input, at) == 0 {
+        return fail(p, ErrorKind::InvalidUtf8, at)
+    }
+    return fail(p, otherwise, at)
+}
+
+fn unexpected_here(input: &[u8], p: &mut Parser, otherwise: ErrorKind) -> bool {
+    let at = p.pos
+    return unexpected(input, p, at, otherwise)
+}
+
+// The length of the character at `i` when it may appear in a comment or a
+// string: valid UTF-8 and not a control character other than tab. Otherwise
+// records the error and returns 0. The caller has dealt with newlines.
+fn text_char(input: &[u8], p: &mut Parser, i: i32) -> i32 {
+    let c = input[i]
+    if c >= 128 {
+        let l = utf8_len(input, i)
+        if l == 0 {
+            fail(p, ErrorKind::InvalidUtf8, i)
+        }
+        return l
+    }
+    if c == 127 || (c < 32 && c != '\t') {
+        fail(p, ErrorKind::ControlCharacter, i)
+        return 0
+    }
+    return 1
+}
+
+fn skip_ws(input: &[u8], p: &mut Parser) {
+    let n = len(input)
+    while p.pos < n && is_ws(input[p.pos]) {
+        p.pos += 1
+    }
+}
+
+// At a `#`: skip to the end of the line, leaving the newline.
+fn skip_comment(input: &[u8], p: &mut Parser) -> bool {
+    let n = len(input)
+    var i = p.pos + 1
+    while i < n && newline_len(input, i) == 0 {
+        let l = text_char(input, p, i)
+        if l == 0 {
+            return false
+        }
+        i += l
+    }
+    p.pos = i
+    return true
+}
+
+// After a key/value pair or a header: optional white space and comment,
+// then a newline or the end of the input.
+fn line_end(input: &[u8], p: &mut Parser) -> bool {
+    skip_ws(input, p)
+    let n = len(input)
+    if p.pos < n && input[p.pos] == '#' {
+        if !skip_comment(input, p) {
+            return false
+        }
+    }
+    if p.pos >= n {
+        return true
+    }
+    let nl = newline_len(input, p.pos)
+    if nl == 0 {
+        return unexpected_here(input, p, ErrorKind::UnexpectedCharacter)
+    }
+    p.pos += nl
+    return true
+}
+
+// Inside an array: skip white space, newlines and comments.
+fn skip_blank(input: &[u8], p: &mut Parser) -> bool {
+    let n = len(input)
+    while p.pos < n {
+        let c = input[p.pos]
+        if is_ws(c) {
+            p.pos += 1
+        } else if c == '#' {
+            if !skip_comment(input, p) {
+                return false
+            }
+        } else {
+            let nl = newline_len(input, p.pos)
+            if nl == 0 {
+                return true
+            }
+            p.pos += nl
+        }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Parser: strings
+// ---------------------------------------------------------------------------
+
+fn append_utf8(out: &mut bytes, v: i64) {
+    if v < 128 {
+        push(out, v as u8)
+    } else if v < 2048 {
+        push(out, (192 + (v >> 6)) as u8)
+        push(out, (128 + (v & 63)) as u8)
+    } else if v < 65536 {
+        push(out, (224 + (v >> 12)) as u8)
+        push(out, (128 + ((v >> 6) & 63)) as u8)
+        push(out, (128 + (v & 63)) as u8)
+    } else {
+        push(out, (240 + (v >> 18)) as u8)
+        push(out, (128 + ((v >> 12) & 63)) as u8)
+        push(out, (128 + ((v >> 6) & 63)) as u8)
+        push(out, (128 + (v & 63)) as u8)
+    }
+}
+
+// At the backslash at `i` in a basic string opened at `open`: append what
+// the escape stands for and return the index after it, or -1 on error.
+fn parse_escape(input: &[u8], p: &mut Parser, i: i32, open: i32, out: &mut bytes) -> i32 {
+    let n = len(input)
+    if i + 1 >= n {
+        fail(p, ErrorKind::UnterminatedString, open)
+        return -1
+    }
+    let e = input[i + 1]
+    var simple = 0
+    if e == 'b' {
+        simple = 8
+    } else if e == 't' {
+        simple = 9
+    } else if e == 'n' {
+        simple = 10
+    } else if e == 'f' {
+        simple = 12
+    } else if e == 'r' {
+        simple = 13
+    } else if e == '"' {
+        simple = 34
+    } else if e == '\\' {
+        simple = 92
+    }
+    if simple != 0 {
+        push(out, simple as u8)
+        return i + 2
+    }
+    var digits = 0
+    if e == 'u' {
+        digits = 4
+    } else if e == 'U' {
+        digits = 8
+    }
+    if digits == 0 || i + 2 + digits > n {
+        fail(p, ErrorKind::InvalidEscape, i)
+        return -1
+    }
+    var v: i64 = 0
+    for k in 0..digits {
+        let d = digit_value(input[i + 2 + k], 16)
+        if d < 0 {
+            fail(p, ErrorKind::InvalidEscape, i)
+            return -1
+        }
+        v = v * 16 + d
+    }
+    if v > 1114111 || (v >= 55296 && v <= 57343) {
+        fail(p, ErrorKind::InvalidEscape, i)
+        return -1
+    }
+    append_utf8(out, v)
+    return i + 2 + digits
+}
+
+// At the opening `"` of a basic string: append its value to `out`.
+fn parse_basic(input: &[u8], p: &mut Parser, out: &mut bytes) -> bool {
+    let n = len(input)
+    let open = p.pos
+    var i = open + 1
+    var run = i
+    while i < n {
+        let c = input[i]
+        if c == '"' {
+            std::append_byte_slice(out, input[run:i])
+            p.pos = i + 1
+            return true
+        }
+        if c == '\\' {
+            std::append_byte_slice(out, input[run:i])
+            i = parse_escape(input, p, i, open, out)
+            if i < 0 {
+                return false
+            }
+            run = i
+            continue
+        }
+        if newline_len(input, i) > 0 {
+            return fail(p, ErrorKind::UnterminatedString, open)
+        }
+        let l = text_char(input, p, i)
+        if l == 0 {
+            return false
+        }
+        i += l
+    }
+    return fail(p, ErrorKind::UnterminatedString, open)
+}
+
+// At the opening `'` of a literal string.
+fn parse_literal(input: &[u8], p: &mut Parser, out: &mut bytes) -> bool {
+    let n = len(input)
+    let open = p.pos
+    var i = open + 1
+    while i < n {
+        let c = input[i]
+        if c == '\'' {
+            std::append_byte_slice(out, input[open + 1:i])
+            p.pos = i + 1
+            return true
+        }
+        if newline_len(input, i) > 0 {
+            return fail(p, ErrorKind::UnterminatedString, open)
+        }
+        let l = text_char(input, p, i)
+        if l == 0 {
+            return false
+        }
+        i += l
+    }
+    return fail(p, ErrorKind::UnterminatedString, open)
+}
+
+// The number of `quote` bytes in a row at `i`, counting at most five: one or
+// two are content, three close the string, and four or five are one or two
+// content quotes followed by the closing three.
+fn quote_run(input: &[u8], i: i32, quote: u8) -> i32 {
+    let n = len(input)
+    var q = 0
+    while q < 5 && i + q < n && input[i + q] == quote {
+        q += 1
+    }
+    return q
+}
+
+// At the opening `"""` or `'''` of a multi-line string. A newline right
+// after the opening quotes is dropped, and CRLF is stored as LF.
+fn parse_multiline(input: &[u8], p: &mut Parser, out: &mut bytes) -> bool {
+    let n = len(input)
+    let open = p.pos
+    let quote = input[open]
+    let basic = quote == '"'
+    var i = open + 3
+    i += newline_len(input, i)
+    var run = i
+    while i < n {
+        let c = input[i]
+        if c == quote {
+            let q = quote_run(input, i, quote)
+            if q < 3 {
+                i += q
+                continue
+            }
+            std::append_byte_slice(out, input[run:i + q - 3])
+            p.pos = i + q
+            return true
+        }
+        if basic && c == '\\' {
+            std::append_byte_slice(out, input[run:i])
+            var j = i + 1
+            while j < n && is_ws(input[j]) {
+                j += 1
+            }
+            if newline_len(input, j) > 0 {
+                // A line-ending backslash: drop it and all white space and
+                // newlines up to the next other character.
+                while j < n && (is_ws(input[j]) || newline_len(input, j) > 0) {
+                    j += 1
+                }
+                i = j
+            } else {
+                i = parse_escape(input, p, i, open, out)
+                if i < 0 {
+                    return false
+                }
+            }
+            run = i
+            continue
+        }
+        let nl = newline_len(input, i)
+        if nl == 1 {
+            i += 1
+        } else if nl == 2 {
+            std::append_byte_slice(out, input[run:i])
+            i += 1
+            run = i
+            i += 1
+        } else {
+            let l = text_char(input, p, i)
+            if l == 0 {
+                return false
+            }
+            i += l
+        }
+    }
+    return fail(p, ErrorKind::UnterminatedString, open)
+}
+
+fn triple_at(input: &[u8], i: i32) -> bool {
+    return i + 2 < len(input) && input[i + 1] == input[i] && input[i + 2] == input[i]
+}
+
+// At a `"` or `'`: any of the four string forms.
+fn parse_string(input: &[u8], p: &mut Parser, out: &mut bytes) -> bool {
+    if triple_at(input, p.pos) {
+        return parse_multiline(input, p, out)
+    }
+    if input[p.pos] == '"' {
+        return parse_basic(input, p, out)
+    }
+    return parse_literal(input, p, out)
+}
+
+// ---------------------------------------------------------------------------
+// Parser: numbers, dates and times
+// ---------------------------------------------------------------------------
+
+// Skip decimal digits from `i`, allowing single underscores between digits.
+// Returns `i` itself when no digit is there.
+fn scan_digits(input: &[u8], i: i32, e: i32) -> i32 {
+    var j = i
+    while j < e {
+        let c = input[j]
+        if is_digit(c) {
+            j += 1
+        } else if c == '_' && j > i && is_digit(input[j - 1]) && j + 1 < e && is_digit(input[j + 1]) {
+            j += 1
+        } else {
+            return j
+        }
+    }
+    return j
+}
+
+// The index after the run of digits starting at `i`.
+fn scan_plain_digits(input: &[u8], i: i32, e: i32) -> i32 {
+    var j = i
+    while j < e && is_digit(input[j]) {
+        j += 1
+    }
+    return j
+}
+
+fn set_integer(doc: &mut Document, id: i32, v: i64) {
+    doc.nodes[id].kind = Kind::Integer
+    doc.nodes[id].ival = v
+}
+
+fn set_float(doc: &mut Document, id: i32, v: f64) {
+    doc.nodes[id].kind = Kind::Float
+    doc.nodes[id].fval = v
+}
+
+// A hex, octal or binary integer: the token s..e starts with `0x`, `0o` or
+// `0b`.
+fn parse_radix(input: &[u8], p: &mut Parser, doc: &mut Document, id: i32, s: i32, e: i32, radix: i64) -> bool {
+    let max: i64 = 9223372036854775807
+    var v: i64 = 0
+    var over = false
+    var j = s + 2
+    if j >= e {
+        return fail(p, ErrorKind::InvalidNumber, s)
+    }
+    while j < e {
+        let c = input[j]
+        if c == '_' {
+            if j == s + 2 || j + 1 >= e || input[j - 1] == '_' || input[j + 1] == '_' {
+                return fail(p, ErrorKind::InvalidNumber, j)
+            }
+        } else {
+            let d = digit_value(c, radix)
+            if d < 0 {
+                return fail(p, ErrorKind::InvalidNumber, j)
+            }
+            if v > (max - d) / radix {
+                over = true
+            } else {
+                v = v * radix + d
+            }
+        }
+        j += 1
+    }
+    if over {
+        return fail(p, ErrorKind::IntegerOutOfRange, s)
+    }
+    set_integer(doc, id, v)
+    return true
+}
+
+// Convert float text whose syntax has been checked and whose underscores
+// are gone. The only way `std::parse_f64` can then refuse is a value too
+// large to be finite.
+fn finish_float(p: &mut Parser, doc: &mut Document, id: i32, text: &[u8], at: i32) -> bool {
+    match std::parse_f64(text) {
+        Some(v) => {
+            set_float(doc, id, v)
+            return true
+        }
+        None => { }
+    }
+    return fail(p, ErrorKind::FloatOutOfRange, at)
+}
+
+// An integer or float: the token s..e.
+fn parse_number(input: &[u8], p: &mut Parser, doc: &mut Document, id: i32, s: i32, e: i32) -> bool {
+    var i = s
+    var negative = false
+    if input[i] == '+' || input[i] == '-' {
+        negative = input[i] == '-'
+        i += 1
+    }
+    let body = input[i:e]
+    if std::bytes_eq_str(body, "inf") {
+        var v = 1.0 / 0.0
+        if negative {
+            v = -v
+        }
+        set_float(doc, id, v)
+        return true
+    }
+    if std::bytes_eq_str(body, "nan") {
+        set_float(doc, id, 0.0 / 0.0)
+        return true
+    }
+    if i >= e || !is_digit(input[i]) {
+        return fail(p, ErrorKind::InvalidValue, s)
+    }
+    if input[i] == '0' && i + 1 < e {
+        var radix: i64 = 0
+        if input[i + 1] == 'x' {
+            radix = 16
+        } else if input[i + 1] == 'o' {
+            radix = 8
+        } else if input[i + 1] == 'b' {
+            radix = 2
+        }
+        if radix != 0 {
+            if i != s {
+                return fail(p, ErrorKind::InvalidNumber, s)
+            }
+            return parse_radix(input, p, doc, id, s, e, radix)
+        }
+    }
+    let int_end = scan_digits(input, i, e)
+    if input[i] == '0' && int_end - i > 1 {
+        return fail(p, ErrorKind::InvalidNumber, i)
+    }
+    if int_end == e {
+        // Accumulate below zero, where the range is one larger.
+        let min: i64 = -9223372036854775807 - 1
+        var v: i64 = 0
+        var over = false
+        for j in i..e {
+            if input[j] != '_' {
+                let d = (input[j] - '0') as i64
+                if v < (min + d) / 10 {
+                    over = true
+                } else {
+                    v = v * 10 - d
+                }
+            }
+        }
+        if !negative {
+            if v == min {
+                over = true
+            } else {
+                v = -v
+            }
+        }
+        if over {
+            return fail(p, ErrorKind::IntegerOutOfRange, s)
+        }
+        set_integer(doc, id, v)
+        return true
+    }
+    var k = int_end
+    if input[k] == '.' {
+        let frac_end = scan_digits(input, k + 1, e)
+        if frac_end == k + 1 {
+            return fail(p, ErrorKind::InvalidNumber, k)
+        }
+        k = frac_end
+    }
+    if k < e && (input[k] == 'e' || input[k] == 'E') {
+        k += 1
+        if k < e && (input[k] == '+' || input[k] == '-') {
+            k += 1
+        }
+        let exp_end = scan_digits(input, k, e)
+        if exp_end == k {
+            return fail(p, ErrorKind::InvalidNumber, k)
+        }
+        k = exp_end
+    }
+    if k != e {
+        return fail(p, ErrorKind::InvalidNumber, k)
+    }
+    var underscores = false
+    for j in s..e {
+        if input[j] == '_' {
+            underscores = true
+        }
+    }
+    if !underscores {
+        return finish_float(p, doc, id, input[s:e], s)
+    }
+    var plain: bytes = seq_new()
+    for j in s..e {
+        if input[j] != '_' {
+            push(plain, input[j])
+        }
+    }
+    return finish_float(p, doc, id, &plain, s)
+}
+
+// The value of the two digits at `i`, or -1 when they are not both there
+// before `e`.
+fn two_digits(input: &[u8], i: i32, e: i32) -> i32 {
+    if i + 2 > e || !is_digit(input[i]) || !is_digit(input[i + 1]) {
+        return -1
+    }
+    return ((input[i] - '0') as i32) * 10 + ((input[i + 1] - '0') as i32)
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+    if month == 2 {
+        if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+            return 29
+        }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    return 31
+}
+
+// Whether the fields of `dt` that are present are in range, and the parts
+// present make one of the four TOML types.
+fn date_time_ok(dt: DateTime) -> bool {
+    if !dt.has_date && !dt.has_time {
+        return false
+    }
+    if dt.has_offset && !(dt.has_date && dt.has_time) {
+        return false
+    }
+    if dt.has_date {
+        if dt.year < 0 || dt.year > 9999 || dt.month < 1 || dt.month > 12 {
+            return false
+        }
+        if dt.day < 1 || dt.day > days_in_month(dt.year, dt.month) {
+            return false
+        }
+    }
+    if dt.has_time {
+        if dt.hour < 0 || dt.hour > 23 || dt.minute < 0 || dt.minute > 59 || dt.second < 0 {
+            return false
+        }
+        if dt.second > 59 && !(dt.second == 60 && dt.minute == 59) {
+            return false
+        }
+        if dt.nanosecond < 0 || dt.nanosecond > 999999999 {
+            return false
+        }
+    }
+    if dt.has_offset {
+        if dt.offset_minutes <= -1440 || dt.offset_minutes >= 1440 {
+            return false
+        }
+    }
+    return true
+}
+
+fn date_kind(dt: DateTime) -> Kind {
+    if dt.has_offset {
+        return Kind::OffsetDateTime
+    }
+    if dt.has_date && dt.has_time {
+        return Kind::LocalDateTime
+    }
+    if dt.has_date {
+        return Kind::LocalDate
+    }
+    return Kind::LocalTime
+}
+
+// Make node `id` hold `dt`, which the caller has checked.
+fn set_date(doc: &mut Document, id: i32, dt: DateTime) {
+    if is_date_code(code_of(doc, id)) {
+        doc.dates[doc.nodes[id].ival] = dt
+    } else {
+        doc.nodes[id].ival = len(doc.dates) as i64
+        push(doc.dates, dt)
+    }
+    doc.nodes[id].kind = date_kind(dt)
+}
+
+// A date, time or date-time: the token s..e.
+fn parse_date_time(input: &[u8], p: &mut Parser, doc: &mut Document, id: i32, s: i32, e: i32) -> bool {
+    var dt = no_date()
+    var i = s
+    var time_follows = true
+    if e - s > 4 && input[s + 4] == '-' {
+        if e - s < 10 || input[s + 7] != '-' {
+            return fail(p, ErrorKind::InvalidDateTime, s)
+        }
+        let century = two_digits(input, s, e)
+        let years = two_digits(input, s + 2, e)
+        dt.month = two_digits(input, s + 5, e)
+        dt.day = two_digits(input, s + 8, e)
+        if century < 0 || years < 0 || dt.month < 0 || dt.day < 0 {
+            return fail(p, ErrorKind::InvalidDateTime, s)
+        }
+        dt.year = century * 100 + years
+        dt.has_date = true
+        i = s + 10
+        time_follows = i < e
+        if time_follows {
+            let sep = input[i]
+            if sep != 'T' && sep != 't' && sep != ' ' {
+                return fail(p, ErrorKind::InvalidDateTime, s)
+            }
+            i += 1
+        }
+    }
+    if time_follows {
+        dt.hour = two_digits(input, i, e)
+        dt.minute = two_digits(input, i + 3, e)
+        dt.second = two_digits(input, i + 6, e)
+        if dt.hour < 0 || dt.minute < 0 || dt.second < 0 || input[i + 2] != ':' || input[i + 5] != ':' {
+            return fail(p, ErrorKind::InvalidDateTime, s)
+        }
+        dt.has_time = true
+        i += 8
+        if i < e && input[i] == '.' {
+            i += 1
+            let first = i
+            var scale = 100000000
+            while i < e && is_digit(input[i]) {
+                dt.nanosecond += ((input[i] - '0') as i32) * scale
+                scale = scale / 10
+                i += 1
+            }
+            if i == first {
+                return fail(p, ErrorKind::InvalidDateTime, s)
+            }
+        }
+        if i < e && dt.has_date {
+            let z = input[i]
+            if z == 'Z' || z == 'z' {
+                dt.has_offset = true
+                i += 1
+            } else if z == '+' || z == '-' {
+                let oh = two_digits(input, i + 1, e)
+                let om = two_digits(input, i + 4, e)
+                if oh < 0 || oh > 23 || om < 0 || om > 59 || input[i + 3] != ':' {
+                    return fail(p, ErrorKind::InvalidDateTime, s)
+                }
+                dt.offset_minutes = oh * 60 + om
+                if z == '-' {
+                    dt.offset_minutes = -dt.offset_minutes
+                }
+                dt.has_offset = true
+                i += 6
+            }
+        }
+    }
+    if i != e || !date_time_ok(dt) {
+        return fail(p, ErrorKind::InvalidDateTime, s)
+    }
+    set_date(doc, id, dt)
+    return true
+}
+
+// A value that is not a string, array or inline table: the token s..e.
+fn parse_scalar(input: &[u8], p: &mut Parser, doc: &mut Document, id: i32, s: i32, e: i32) -> bool {
+    let t = input[s:e]
+    if std::bytes_eq_str(t, "true") {
+        doc.nodes[id].kind = Kind::Boolean
+        doc.nodes[id].ival = 1
+        return true
+    }
+    if std::bytes_eq_str(t, "false") {
+        doc.nodes[id].kind = Kind::Boolean
+        doc.nodes[id].ival = 0
+        return true
+    }
+    // A token that starts with a digit is a date or time when it has a `:`
+    // or starts with four digits and a `-`; otherwise it is a number.
+    if is_digit(input[s]) {
+        var dated = e - s > 4 && input[s + 4] == '-' && scan_plain_digits(input, s, e) == s + 4
+        for i in s..e {
+            if input[i] == ':' {
+                dated = true
+            }
+        }
+        if dated {
+            return parse_date_time(input, p, doc, id, s, e)
+        }
+    }
+    return parse_number(input, p, doc, id, s, e)
+}
+
+// ---------------------------------------------------------------------------
+// Parser: keys, values, tables
+// ---------------------------------------------------------------------------
+
+// Read one part of a key (bare, basic or literal) into the parser's key
+// fields.
+fn parse_key_part(input: &[u8], p: &mut Parser) -> bool {
+    let n = len(input)
+    if p.pos >= n {
+        return fail(p, ErrorKind::UnexpectedEnd, n)
+    }
+    let c = input[p.pos]
+    if is_bare(c) {
+        var i = p.pos
+        p.key_s = i
+        while i < n && is_bare(input[i]) {
+            i += 1
+        }
+        p.key_e = i
+        p.key_decoded = false
+        p.pos = i
+        return true
+    }
+    if c != '"' && c != '\'' {
+        return unexpected_here(input, p, ErrorKind::InvalidKey)
+    }
+    if triple_at(input, p.pos) {
+        return fail_here(p, ErrorKind::InvalidKey)
+    }
+    var text: bytes = seq_new()
+    if c == '"' {
+        if !parse_basic(input, p, &mut text) {
+            return false
+        }
+    } else {
+        if !parse_literal(input, p, &mut text) {
+            return false
+        }
+    }
+    p.scratch = text
+    p.key_decoded = true
+    return true
+}
+
+// The member of `table` named by the key part read last, or -1.
+fn key_lookup(input: &[u8], p: &Parser, doc: &Document, table: i32) -> i32 {
+    if p.key_decoded {
+        return find_child(doc, table, &p.scratch)
+    }
+    return find_child(doc, table, input[p.key_s:p.key_e])
+}
+
+// Add a member to `table` under the key part read last.
+fn key_new_node(input: &[u8], p: &Parser, doc: &mut Document, kind: Kind, table: i32, state: i32) -> i32 {
+    if p.key_decoded {
+        return new_node(doc, kind, table, &p.scratch, state)
+    }
+    return new_node(doc, kind, table, input[p.key_s:p.key_e], state)
+}
+
+// Parse the value at the cursor into the existing node `id`. Recursion is
+// bounded by `max_depth`, because every level is a node one deeper.
+fn parse_value(input: &[u8], p: &mut Parser, doc: &mut Document, id: i32) -> bool {
+    let n = len(input)
+    if p.pos >= n {
+        return fail(p, ErrorKind::UnexpectedEnd, n)
+    }
+    let c = input[p.pos]
+    if c == '"' || c == '\'' {
+        let node = &mut doc.nodes[id]
+        node.kind = Kind::String
+        return parse_string(input, p, &mut node.text)
+    }
+    if c == '[' {
+        doc.nodes[id].kind = Kind::Array
+        p.pos += 1
+        while true {
+            if !skip_blank(input, p) {
+                return false
+            }
+            if p.pos >= n {
+                return fail(p, ErrorKind::UnexpectedEnd, n)
+            }
+            if input[p.pos] == ']' {
+                p.pos += 1
+                return true
+            }
+            if !room(doc, id) {
+                return fail_here(p, ErrorKind::TooDeep)
+            }
+            let child = new_node(doc, Kind::Integer, id, input[0:0], st_plain())
+            if !parse_value(input, p, doc, child) {
+                return false
+            }
+            if !skip_blank(input, p) {
+                return false
+            }
+            if p.pos < n && input[p.pos] == ',' {
+                p.pos += 1
+            } else if p.pos >= n || input[p.pos] != ']' {
+                return unexpected_here(input, p, ErrorKind::UnexpectedCharacter)
+            }
+        }
+        return false
+    }
+    if c == '{' {
+        doc.nodes[id].kind = Kind::Table
+        doc.nodes[id].state = st_inline()
+        p.pos += 1
+        skip_ws(input, p)
+        if p.pos < n && input[p.pos] == '}' {
+            p.pos += 1
+            return true
+        }
+        while true {
+            if newline_len(input, p.pos) > 0 {
+                return fail_here(p, ErrorKind::UnexpectedCharacter)
+            }
+            if !parse_key_value(input, p, doc, id) {
+                return false
+            }
+            skip_ws(input, p)
+            if p.pos < n && input[p.pos] == '}' {
+                p.pos += 1
+                return true
+            }
+            if p.pos >= n || input[p.pos] != ',' {
+                return unexpected_here(input, p, ErrorKind::UnexpectedCharacter)
+            }
+            p.pos += 1
+            skip_ws(input, p)
+            if p.pos < n && input[p.pos] == '}' {
+                return fail_here(p, ErrorKind::UnexpectedCharacter)
+            }
+        }
+        return false
+    }
+    let s = p.pos
+    var e = s
+    while e < n && is_token(input[e]) {
+        e += 1
+    }
+    // A date and a time may be separated by one space instead of `T`.
+    if e - s == 10 && input[s + 4] == '-' && e + 1 < n && input[e] == ' ' && is_digit(input[e + 1]) {
+        e += 1
+        while e < n && is_token(input[e]) {
+            e += 1
+        }
+    }
+    if e == s {
+        return unexpected(input, p, s, ErrorKind::InvalidValue)
+    }
+    p.pos = e
+    return parse_scalar(input, p, doc, id, s, e)
+}
+
+// 0 for a scalar, 1 for a table, 2 for an array.
+fn node_class(doc: &Document, id: i32) -> i32 {
+    let code = code_of(doc, id)
+    if code == 10 {
+        return 1
+    }
+    if code == 9 {
+        return 2
+    }
+    return 0
+}
+
+// Parse `key = value` (the key possibly dotted) into `table`.
+fn parse_key_value(input: &[u8], p: &mut Parser, doc: &mut Document, table: i32) -> bool {
+    let n = len(input)
+    var target = table
+    while true {
+        let key_at = p.pos
+        if !parse_key_part(input, p) {
+            return false
+        }
+        skip_ws(input, p)
+        if p.pos < n && input[p.pos] == '.' {
+            p.pos += 1
+            skip_ws(input, p)
+            var child = key_lookup(input, p, doc, target)
+            if child < 0 {
+                if !room(doc, target) {
+                    return fail(p, ErrorKind::TooDeep, key_at)
+                }
+                child = key_new_node(input, p, doc, Kind::Table, target, st_dotted())
+            } else {
+                let class = node_class(doc, child)
+                let state = doc.nodes[child].state
+                if class != 1 {
+                    return fail(p, ErrorKind::NotATable, key_at)
+                }
+                if state == st_inline() {
+                    return fail(p, ErrorKind::ImmutableTable, key_at)
+                }
+                if state == st_header() {
+                    return fail(p, ErrorKind::DuplicateTable, key_at)
+                }
+                doc.nodes[child].state = st_dotted()
+            }
+            target = child
+            continue
+        }
+        if p.pos >= n || input[p.pos] != '=' {
+            return unexpected_here(input, p, ErrorKind::UnexpectedCharacter)
+        }
+        if key_lookup(input, p, doc, target) >= 0 {
+            return fail(p, ErrorKind::DuplicateKey, key_at)
+        }
+        if !room(doc, target) {
+            return fail(p, ErrorKind::TooDeep, key_at)
+        }
+        let id = key_new_node(input, p, doc, Kind::Integer, target, st_plain())
+        p.pos += 1
+        skip_ws(input, p)
+        return parse_value(input, p, doc, id)
+    }
+    return false
+}
+
+// At a `[`: parse a `[table]` or `[[array of tables]]` header and return
+// the table that the following key/value pairs belong to, or -1 on error.
+fn parse_header(input: &[u8], p: &mut Parser, doc: &mut Document) -> i32 {
+    let n = len(input)
+    var tables = false
+    p.pos += 1
+    if p.pos < n && input[p.pos] == '[' {
+        tables = true
+        p.pos += 1
+    }
+    var target = 0
+    while true {
+        skip_ws(input, p)
+        let key_at = p.pos
+        if !parse_key_part(input, p) {
+            return -1
+        }
+        skip_ws(input, p)
+        if p.pos < n && input[p.pos] == '.' {
+            p.pos += 1
+            var child = key_lookup(input, p, doc, target)
+            if child < 0 {
+                if !room(doc, target) {
+                    fail(p, ErrorKind::TooDeep, key_at)
+                    return -1
+                }
+                child = key_new_node(input, p, doc, Kind::Table, target, st_implicit())
+            } else {
+                let class = node_class(doc, child)
+                let state = doc.nodes[child].state
+                if class == 0 {
+                    fail(p, ErrorKind::NotATable, key_at)
+                    return -1
+                }
+                if class == 1 && state == st_inline() {
+                    fail(p, ErrorKind::ImmutableTable, key_at)
+                    return -1
+                }
+                if class == 2 {
+                    if state != st_tables() {
+                        fail(p, ErrorKind::StaticArray, key_at)
+                        return -1
+                    }
+                    // The path continues in the array's newest table.
+                    child = child_at(doc, child, child_count(doc, child) - 1)
+                }
+            }
+            target = child
+            continue
+        }
+        if p.pos >= n || input[p.pos] != ']' {
+            unexpected_here(input, p, ErrorKind::UnexpectedCharacter)
+            return -1
+        }
+        p.pos += 1
+        if tables {
+            if p.pos >= n || input[p.pos] != ']' {
+                unexpected_here(input, p, ErrorKind::UnexpectedCharacter)
+                return -1
+            }
+            p.pos += 1
+        }
+        var child = key_lookup(input, p, doc, target)
+        if child >= 0 {
+            let class = node_class(doc, child)
+            let state = doc.nodes[child].state
+            if class == 0 {
+                fail(p, ErrorKind::DuplicateKey, key_at)
+                return -1
+            }
+            if class == 2 && state != st_tables() {
+                fail(p, ErrorKind::StaticArray, key_at)
+                return -1
+            }
+            if tables {
+                if class == 1 {
+                    fail(p, ErrorKind::DuplicateTable, key_at)
+                    return -1
+                }
+            } else {
+                if class == 2 || state != st_implicit() {
+                    fail(p, ErrorKind::DuplicateTable, key_at)
+                    return -1
+                }
+                doc.nodes[child].state = st_header()
+                return child
+            }
+        } else {
+            if !room(doc, target) {
+                fail(p, ErrorKind::TooDeep, key_at)
+                return -1
+            }
+            if !tables {
+                return key_new_node(input, p, doc, Kind::Table, target, st_header())
+            }
+            child = key_new_node(input, p, doc, Kind::Array, target, st_tables())
+        }
+        if !room(doc, child) {
+            fail(p, ErrorKind::TooDeep, key_at)
+            return -1
+        }
+        return new_node(doc, Kind::Table, child, input[0:0], st_header())
+    }
+    return -1
+}
+
+fn parse_document(input: &[u8], p: &mut Parser, doc: &mut Document) -> bool {
+    let n = len(input)
+    if n >= 3 && input[0] == 239 && input[1] == 187 && input[2] == 191 {
+        p.pos = 3
+    }
+    var current = 0
+    while true {
+        skip_ws(input, p)
+        if p.pos >= n {
+            return true
+        }
+        let c = input[p.pos]
+        let nl = newline_len(input, p.pos)
+        if nl > 0 {
+            p.pos += nl
+        } else if c == '#' {
+            if !skip_comment(input, p) {
+                return false
+            }
+        } else {
+            if c == '[' {
+                current = parse_header(input, p, doc)
+                if current < 0 {
+                    return false
+                }
+            } else {
+                if !parse_key_value(input, p, doc, current) {
+                    return false
+                }
+            }
+            if !line_end(input, p) {
+                return false
+            }
+        }
+    }
+    return false
+}
+
+/// Parse a TOML 1.0.0 document. Returns the `Document`, or the first error in document order with its position. Empty input is an empty document. Time and memory are linear in the input (see the note on key hashing at the top of this file).
+pub fn parse(input: &[u8]) -> Result<Document, ParseError> {
+    var doc = new_document()
+    var p = Parser {
+        pos: 0, kind: ErrorKind::UnexpectedEnd, at: 0,
+        key_s: 0, key_e: 0, key_decoded: false, scratch: seq_new(),
+    }
+    let n = len(input)
+    if n > max_input_len() {
+        return Result::Err(ParseError { kind: ErrorKind::TooLarge, line: 1, column: 1, offset: 0 })
+    }
+    if parse_document(input, &mut p, &mut doc) {
+        return Result::Ok(doc)
+    }
+    var line = 1
+    var column = 1
+    for i in 0..p.at {
+        if input[i] == '\n' {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+    }
+    return Result::Err(ParseError { kind: p.kind, line: line, column: column, offset: p.at })
+}
+
+/// Appends a one-line English description of `e` to `out`, such as `line 3, column 7: duplicate key`, without a newline.
+pub fn append_error(out: &mut bytes, e: ParseError) {
+    std::append_str(out, "line ")
+    std::append_i64_decimal(out, e.line as i64)
+    std::append_str(out, ", column ")
+    std::append_i64_decimal(out, e.column as i64)
+    std::append_str(out, ": ")
+    match e.kind {
+        TooLarge => { std::append_str(out, "input too large") }
+        InvalidUtf8 => { std::append_str(out, "invalid UTF-8") }
+        ControlCharacter => { std::append_str(out, "control character not allowed") }
+        UnexpectedEnd => { std::append_str(out, "unexpected end of input") }
+        UnexpectedCharacter => { std::append_str(out, "unexpected character") }
+        InvalidKey => { std::append_str(out, "invalid key") }
+        InvalidValue => { std::append_str(out, "invalid value") }
+        UnterminatedString => { std::append_str(out, "unterminated string") }
+        InvalidEscape => { std::append_str(out, "invalid escape sequence") }
+        InvalidNumber => { std::append_str(out, "invalid number") }
+        IntegerOutOfRange => { std::append_str(out, "integer out of range") }
+        FloatOutOfRange => { std::append_str(out, "float out of range") }
+        InvalidDateTime => { std::append_str(out, "invalid date or time") }
+        DuplicateKey => { std::append_str(out, "duplicate key") }
+        DuplicateTable => { std::append_str(out, "table defined twice") }
+        NotATable => { std::append_str(out, "key is not a table") }
+        ImmutableTable => { std::append_str(out, "inline table cannot be extended") }
+        StaticArray => { std::append_str(out, "array cannot be extended") }
+        TooDeep => { std::append_str(out, "nesting too deep") }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a document
+// ---------------------------------------------------------------------------
+
+/// The kind of node `id`, or `Kind::Missing` when `id` names no node. Constant time.
+pub fn kind(doc: &Document, id: i32) -> Kind {
+    if !valid(doc, id) {
+        return Kind::Missing
+    }
+    return doc.nodes[id].kind
+}
+
+/// The member of table `table` whose key is exactly `key` (dots are not special here), or -1 when there is none or `table` is not a table. Expected constant time plus the key's length.
+pub fn get(doc: &Document, table: i32, key: &str) -> i32 {
+    if !is_table(doc, table) {
+        return -1
+    }
+    return find_child_str(doc, table, key, 0, len(key))
+}
+
+/// The node reached from the root by a dotted path such as `server.tls.port`, or -1. Each part is a table key, or, when the node reached so far is an array, a decimal index (`servers.0.name`). The empty path is the root. Parts are split at every dot, so a key that itself contains a dot can only be reached with `get`.
+pub fn get_path(doc: &Document, path: &str) -> i32 {
+    return get_path_from(doc, 0, path)
+}
+
+/// `get_path` starting from node `from` instead of the root.
+pub fn get_path_from(doc: &Document, from: i32, path: &str) -> i32 {
+    let n = len(path)
+    var id = from
+    if !valid(doc, id) {
+        return -1
+    }
+    if n == 0 {
+        return id
+    }
+    var start = 0
+    while start <= n {
+        var end = start
+        while end < n && path[end] != '.' {
+            end += 1
+        }
+        if is_table(doc, id) {
+            id = find_child_str(doc, id, path, start, end)
+        } else if is_array(doc, id) {
+            let count = child_count(doc, id)
+            var index = 0
+            if end == start {
+                return -1
+            }
+            for i in start..end {
+                if !is_digit(path[i]) || index >= count {
+                    return -1
+                }
+                index = index * 10 + ((path[i] - '0') as i32)
+            }
+            if index >= count {
+                return -1
+            }
+            id = child_at(doc, id, index)
+        } else {
+            return -1
+        }
+        if id < 0 {
+            return -1
+        }
+        start = end + 1
+    }
+    return id
+}
+
+/// The number of elements of array `id`; 0 when `id` is not an array.
+pub fn array_len(doc: &Document, id: i32) -> i32 {
+    if !is_array(doc, id) {
+        return 0
+    }
+    return child_count(doc, id)
+}
+
+/// Element `i` of array `id`, or -1 when `id` is not an array or `i` is out of range. Constant time.
+pub fn array_at(doc: &Document, id: i32, i: i32) -> i32 {
+    if !is_array(doc, id) || i < 0 || i >= child_count(doc, id) {
+        return -1
+    }
+    return child_at(doc, id, i)
+}
+
+/// The number of members of table `id`; 0 when `id` is not a table.
+pub fn table_len(doc: &Document, id: i32) -> i32 {
+    if !is_table(doc, id) {
+        return 0
+    }
+    return child_count(doc, id)
+}
+
+/// Appends the key of member `i` of table `id` to `out` and returns true; returns false and appends nothing when `id` is not a table or `i` is out of range. Members are in the order they first appeared in the document.
+pub fn table_key_at(doc: &Document, id: i32, i: i32, out: &mut bytes) -> bool {
+    let member = table_value_at(doc, id, i)
+    if member < 0 {
+        return false
+    }
+    let n = &doc.nodes[member]
+    std::append_bytes(out, &n.key)
+    return true
+}
+
+/// The value of member `i` of table `id`, or -1 when `id` is not a table or `i` is out of range. Constant time.
+pub fn table_value_at(doc: &Document, id: i32, i: i32) -> i32 {
+    if !is_table(doc, id) || i < 0 || i >= child_count(doc, id) {
+        return -1
+    }
+    return child_at(doc, id, i)
+}
+
+/// The value of integer node `id`; `None` for any other kind.
+pub fn as_i64(doc: &Document, id: i32) -> Option<i64> {
+    if code_of(doc, id) != 2 {
+        return Option::None
+    }
+    return Option::Some(doc.nodes[id].ival)
+}
+
+/// The value of float node `id`, which may be infinite or NaN. An integer node is converted (rounded to the nearest `f64` beyond 2^53). `None` for any other kind.
+pub fn as_f64(doc: &Document, id: i32) -> Option<f64> {
+    let code = code_of(doc, id)
+    if code == 3 {
+        return Option::Some(doc.nodes[id].fval)
+    }
+    if code == 2 {
+        return Option::Some(doc.nodes[id].ival as f64)
+    }
+    return Option::None
+}
+
+/// The value of boolean node `id`; `None` for any other kind.
+pub fn as_bool(doc: &Document, id: i32) -> Option<bool> {
+    if code_of(doc, id) != 4 {
+        return Option::None
+    }
+    return Option::Some(doc.nodes[id].ival != 0)
+}
+
+/// The value of a date, time or date-time node `id` (any of the four kinds); `None` for any other kind.
+pub fn as_date_time(doc: &Document, id: i32) -> Option<DateTime> {
+    if !is_date_code(code_of(doc, id)) {
+        return Option::None
+    }
+    return Option::Some(doc.dates[doc.nodes[id].ival])
+}
+
+/// Appends the text of string node `id` to `out` and returns true; returns false and appends nothing for any other kind. The text is valid UTF-8 and may contain any character, including NUL.
+pub fn string_copy(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if code_of(doc, id) != 1 {
+        return false
+    }
+    let n = &doc.nodes[id]
+    std::append_bytes(out, &n.text)
+    return true
+}
+
+/// Whether `id` is a string node whose text is exactly `text`.
+pub fn string_eq(doc: &Document, id: i32, text: &str) -> bool {
+    if code_of(doc, id) != 1 {
+        return false
+    }
+    let n = &doc.nodes[id]
+    return std::bytes_eq_str(&n.text, text)
+}
+
+/// The length in bytes of string node `id`, or -1 for any other kind.
+pub fn string_len(doc: &Document, id: i32) -> i32 {
+    if code_of(doc, id) != 1 {
+        return -1
+    }
+    let n = &doc.nodes[id]
+    return len(n.text)
+}
+
+/// The integer at dotted `path` (see `get_path`), or `default` when the path leads nowhere or to a value that is not an integer.
+pub fn i64_or(doc: &Document, path: &str, default: i64) -> i64 {
+    match as_i64(doc, get_path(doc, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// The float at dotted `path` (an integer there is converted, as by `as_f64`), or `default` when the path leads nowhere or to another kind.
+pub fn f64_or(doc: &Document, path: &str, default: f64) -> f64 {
+    match as_f64(doc, get_path(doc, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// The boolean at dotted `path`, or `default` when the path leads nowhere or to a value that is not a boolean.
+pub fn bool_or(doc: &Document, path: &str, default: bool) -> bool {
+    match as_bool(doc, get_path(doc, path)) {
+        Some(v) => { return v }
+        None => { return default }
+    }
+}
+
+/// Appends the string at dotted `path` to `out` and returns true; when the path leads nowhere or to a value that is not a string, appends `default` and returns false.
+pub fn string_or(doc: &Document, path: &str, default: &str, out: &mut bytes) -> bool {
+    if string_copy(doc, get_path(doc, path), out) {
+        return true
+    }
+    std::append_str(out, default)
+    return false
+}
+
+fn same_float(x: f64, y: f64) -> bool {
+    if x != x || y != y {
+        return x != x && y != y
+    }
+    if x == 0.0 && y == 0.0 {
+        return 1.0 / x == 1.0 / y
+    }
+    return x == y
+}
+
+fn same_date(x: DateTime, y: DateTime) -> bool {
+    return x.year == y.year && x.month == y.month && x.day == y.day &&
+        x.hour == y.hour && x.minute == y.minute && x.second == y.second &&
+        x.nanosecond == y.nanosecond && x.offset_minutes == y.offset_minutes &&
+        x.has_date == y.has_date && x.has_time == y.has_time && x.has_offset == y.has_offset
+}
+
+fn same_node(a: &Document, ia: i32, b: &Document, ib: i32) -> bool {
+    let code = code_of(a, ia)
+    if code != code_of(b, ib) {
+        return false
+    }
+    let na = &a.nodes[ia]
+    let nb = &b.nodes[ib]
+    if code == 1 {
+        return std::bytes_eq(&na.text, &nb.text)
+    }
+    if code == 2 || code == 4 {
+        return na.ival == nb.ival
+    }
+    if code == 3 {
+        return same_float(na.fval, nb.fval)
+    }
+    if is_date_code(code) {
+        return same_date(a.dates[na.ival], b.dates[nb.ival])
+    }
+    let count = len(na.kids)
+    if count != len(nb.kids) {
+        return false
+    }
+    for i in 0..count {
+        var other = -1
+        if code == 9 {
+            other = nb.kids[i]
+        } else {
+            let member = &a.nodes[na.kids[i]]
+            other = find_child(b, ib, &member.key)
+        }
+        if other < 0 || !same_node(a, na.kids[i], b, other) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether two documents hold the same data: the same keys with equal values in every table (in any order) and equal elements in the same order in every array. Types must match (integer 1 is not float 1.0); NaN equals NaN, and 0.0 does not equal -0.0. How a table or array was written (inline, dotted, header) does not matter. Linear time.
+pub fn equal(a: &Document, b: &Document) -> bool {
+    return same_node(a, 0, b, 0)
+}
+
+// ---------------------------------------------------------------------------
+// Building a document
+// ---------------------------------------------------------------------------
+
+// The node to hold a scalar under `key` in `table`: a new member, or the
+// existing one when it is a scalar. -1 when `table` is not a table, the key
+// holds an array or table, or there is no room.
+fn scalar_slot(doc: &mut Document, table: i32, key: &str) -> i32 {
+    if !is_table(doc, table) {
+        return -1
+    }
+    let existing = find_child_str(doc, table, key, 0, len(key))
+    if existing >= 0 {
+        if node_class(doc, existing) != 0 {
+            return -1
+        }
+        return existing
+    }
+    if !room(doc, table) {
+        return -1
+    }
+    let name = std::bytes_from_str(key)
+    return new_node(doc, Kind::Integer, table, &name, st_plain())
+}
+
+// A new element at the end of array `array`, or -1.
+fn element_slot(doc: &mut Document, array: i32) -> i32 {
+    if !is_array(doc, array) || !room(doc, array) {
+        return -1
+    }
+    var none: bytes = seq_new()
+    return new_node(doc, Kind::Integer, array, &none, st_plain())
+}
+
+fn put_string(doc: &mut Document, id: i32, value: &str) -> i32 {
+    if id >= 0 {
+        let n = &mut doc.nodes[id]
+        n.kind = Kind::String
+        n.text = std::bytes_from_str(value)
+    }
+    return id
+}
+
+// Make node `id` a scalar other than a string.
+fn put_plain(doc: &mut Document, id: i32, kind: Kind, ival: i64, fval: f64) -> i32 {
+    if id >= 0 {
+        let n = &mut doc.nodes[id]
+        n.kind = kind
+        n.text = seq_new()
+        n.ival = ival
+        n.fval = fval
+    }
+    return id
+}
+
+fn put_date(doc: &mut Document, id: i32, value: DateTime) -> i32 {
+    if id < 0 {
+        return -1
+    }
+    var dt = value
+    if !dt.has_date {
+        dt.year = 0
+        dt.month = 0
+        dt.day = 0
+    }
+    if !dt.has_time {
+        dt.hour = 0
+        dt.minute = 0
+        dt.second = 0
+        dt.nanosecond = 0
+    }
+    if !dt.has_offset {
+        dt.offset_minutes = 0
+    }
+    {
+        let n = &mut doc.nodes[id]
+        n.text = seq_new()
+    }
+    set_date(doc, id, dt)
+    return id
+}
+
+fn bool_value(value: bool) -> i64 {
+    if value {
+        return 1
+    }
+    return 0
+}
+
+/// Sets `key` in table `table` to a string and returns the value's id. An existing scalar under `key` is replaced (keeping its id and position). Returns -1 and changes nothing when `table` is not a table, when `key` already holds an array or table, or when a limit (`max_depth`, `max_nodes`) is reached. Any key is allowed, including the empty one; `serialize` quotes keys as needed.
+pub fn set_string(doc: &mut Document, table: i32, key: &str, value: &str) -> i32 {
+    let id = scalar_slot(doc, table, key)
+    return put_string(doc, id, value)
+}
+
+/// Sets `key` in table `table` to an integer. Returns the value's id, or -1 as `set_string` does.
+pub fn set_i64(doc: &mut Document, table: i32, key: &str, value: i64) -> i32 {
+    let id = scalar_slot(doc, table, key)
+    return put_plain(doc, id, Kind::Integer, value, 0.0)
+}
+
+/// Sets `key` in table `table` to a float (any `f64`, including infinities and NaN). Returns the value's id, or -1 as `set_string` does.
+pub fn set_f64(doc: &mut Document, table: i32, key: &str, value: f64) -> i32 {
+    let id = scalar_slot(doc, table, key)
+    return put_plain(doc, id, Kind::Float, 0, value)
+}
+
+/// Sets `key` in table `table` to a boolean. Returns the value's id, or -1 as `set_string` does.
+pub fn set_bool(doc: &mut Document, table: i32, key: &str, value: bool) -> i32 {
+    let id = scalar_slot(doc, table, key)
+    return put_plain(doc, id, Kind::Boolean, bool_value(value), 0.0)
+}
+
+/// Sets `key` in table `table` to a date, time or date-time; the parts present in `value` decide which of the four kinds it is. Returns the value's id, or -1 as `set_string` does, and also -1 when `value` is not valid: no part present, an offset without both date and time, or a field out of range (the rules `parse` applies; year 0 to 9999).
+pub fn set_date_time(doc: &mut Document, table: i32, key: &str, value: DateTime) -> i32 {
+    if !date_time_ok(value) {
+        return -1
+    }
+    let id = scalar_slot(doc, table, key)
+    return put_date(doc, id, value)
+}
+
+fn add_container(doc: &mut Document, table: i32, key: &str, kind: Kind) -> i32 {
+    if !is_table(doc, table) || !room(doc, table) {
+        return -1
+    }
+    if find_child_str(doc, table, key, 0, len(key)) >= 0 {
+        return -1
+    }
+    let name = std::bytes_from_str(key)
+    return new_node(doc, kind, table, &name, st_plain())
+}
+
+/// Adds an empty table under `key` in table `table` and returns its id. Returns -1 and changes nothing when `table` is not a table, `key` is already present, or a limit is reached.
+pub fn add_table(doc: &mut Document, table: i32, key: &str) -> i32 {
+    return add_container(doc, table, key, Kind::Table)
+}
+
+/// Adds an empty array under `key` in table `table` and returns its id. Returns -1 and changes nothing when `table` is not a table, `key` is already present, or a limit is reached.
+pub fn add_array(doc: &mut Document, table: i32, key: &str) -> i32 {
+    return add_container(doc, table, key, Kind::Array)
+}
+
+/// Appends a string to array `array` and returns the new element's id, or -1 when `array` is not an array or a limit is reached.
+pub fn push_string(doc: &mut Document, array: i32, value: &str) -> i32 {
+    let id = element_slot(doc, array)
+    return put_string(doc, id, value)
+}
+
+/// Appends an integer to array `array`. Returns the new element's id, or -1 as `push_string` does.
+pub fn push_i64(doc: &mut Document, array: i32, value: i64) -> i32 {
+    let id = element_slot(doc, array)
+    return put_plain(doc, id, Kind::Integer, value, 0.0)
+}
+
+/// Appends a float to array `array`. Returns the new element's id, or -1 as `push_string` does.
+pub fn push_f64(doc: &mut Document, array: i32, value: f64) -> i32 {
+    let id = element_slot(doc, array)
+    return put_plain(doc, id, Kind::Float, 0, value)
+}
+
+/// Appends a boolean to array `array`. Returns the new element's id, or -1 as `push_string` does.
+pub fn push_bool(doc: &mut Document, array: i32, value: bool) -> i32 {
+    let id = element_slot(doc, array)
+    return put_plain(doc, id, Kind::Boolean, bool_value(value), 0.0)
+}
+
+/// Appends a date, time or date-time to array `array`. Returns the new element's id, or -1 as `push_string` does, and also -1 when `value` is not valid (see `set_date_time`).
+pub fn push_date_time(doc: &mut Document, array: i32, value: DateTime) -> i32 {
+    if !date_time_ok(value) {
+        return -1
+    }
+    let id = element_slot(doc, array)
+    return put_date(doc, id, value)
+}
+
+/// Appends an empty table to array `array` and returns its id, or -1 as `push_string` does. An array whose elements are all tables is written by `serialize` as an array of tables (`[[name]]`).
+pub fn push_table(doc: &mut Document, array: i32) -> i32 {
+    let id = element_slot(doc, array)
+    if id >= 0 {
+        doc.nodes[id].kind = Kind::Table
+    }
+    return id
+}
+
+/// Appends an empty array to array `array` and returns its id, or -1 as `push_string` does.
+pub fn push_array(doc: &mut Document, array: i32) -> i32 {
+    let id = element_slot(doc, array)
+    if id >= 0 {
+        doc.nodes[id].kind = Kind::Array
+    }
+    return id
+}
+
+// ---------------------------------------------------------------------------
+// Writing TOML
+// ---------------------------------------------------------------------------
+
+fn append_hex_digit(out: &mut bytes, v: i32) {
+    if v < 10 {
+        push(out, ('0' + v) as u8)
+    } else {
+        push(out, ('A' + v - 10) as u8)
+    }
+}
+
+// A basic string: quoted, with `"`, `\` and control characters escaped.
+fn append_quoted(out: &mut bytes, text: &[u8]) {
+    push(out, '"')
+    for c in text {
+        if c == '"' {
+            std::append_str(out, "\\\"")
+        } else if c == '\\' {
+            std::append_str(out, "\\\\")
+        } else if c == 8 {
+            std::append_str(out, "\\b")
+        } else if c == '\t' {
+            std::append_str(out, "\\t")
+        } else if c == '\n' {
+            std::append_str(out, "\\n")
+        } else if c == 12 {
+            std::append_str(out, "\\f")
+        } else if c == '\r' {
+            std::append_str(out, "\\r")
+        } else if c < 32 || c == 127 {
+            std::append_str(out, "\\u00")
+            append_hex_digit(out, (c as i32) / 16)
+            append_hex_digit(out, (c as i32) % 16)
+        } else {
+            push(out, c)
+        }
+    }
+    push(out, '"')
+}
+
+// A key: bare when it can be, otherwise a basic string.
+fn append_key(out: &mut bytes, key: &[u8]) {
+    var bare = len(key) > 0
+    for c in key {
+        if !is_bare(c) {
+            bare = false
+        }
+    }
+    if bare {
+        std::append_bytes(out, key)
+    } else {
+        append_quoted(out, key)
+    }
+}
+
+fn append_node_key(doc: &Document, id: i32, out: &mut bytes) {
+    let n = &doc.nodes[id]
+    append_key(out, &n.key)
+}
+
+fn append_padded(out: &mut bytes, v: i32, width: i32) {
+    var div = 1
+    for i in 1..width {
+        div = div * 10
+    }
+    while div > 0 {
+        push(out, ('0' + (v / div) % 10) as u8)
+        div = div / 10
+    }
+}
+
+fn append_date_time(out: &mut bytes, dt: DateTime) {
+    if dt.has_date {
+        append_padded(out, dt.year, 4)
+        push(out, '-')
+        append_padded(out, dt.month, 2)
+        push(out, '-')
+        append_padded(out, dt.day, 2)
+    }
+    if dt.has_time {
+        if dt.has_date {
+            push(out, 'T')
+        }
+        append_padded(out, dt.hour, 2)
+        push(out, ':')
+        append_padded(out, dt.minute, 2)
+        push(out, ':')
+        append_padded(out, dt.second, 2)
+        if dt.nanosecond != 0 {
+            push(out, '.')
+            var rest = dt.nanosecond
+            var div = 100000000
+            while rest > 0 {
+                push(out, ('0' + rest / div) as u8)
+                rest = rest % div
+                div = div / 10
+            }
+        }
+    }
+    if dt.has_offset {
+        if dt.offset_minutes == 0 {
+            push(out, 'Z')
+        } else {
+            var m = dt.offset_minutes
+            if m < 0 {
+                push(out, '-')
+                m = -m
+            } else {
+                push(out, '+')
+            }
+            append_padded(out, m / 60, 2)
+            push(out, ':')
+            append_padded(out, m % 60, 2)
+        }
+    }
+}
+
+fn append_float(out: &mut bytes, v: f64) {
+    if v != v {
+        std::append_str(out, "nan")
+    } else if v - v != 0.0 {
+        if v < 0.0 {
+            push(out, '-')
+        }
+        std::append_str(out, "inf")
+    } else {
+        std::append_f64(out, v)
+    }
+}
+
+// A value on one line: a scalar, an array as `[a, b]`, a table as an inline
+// table.
+fn append_value(doc: &Document, id: i32, out: &mut bytes) {
+    let code = code_of(doc, id)
+    let n = &doc.nodes[id]
+    if code == 1 {
+        append_quoted(out, &n.text)
+    } else if code == 2 {
+        std::append_i64_decimal(out, n.ival)
+    } else if code == 3 {
+        append_float(out, n.fval)
+    } else if code == 4 {
+        if n.ival != 0 {
+            std::append_str(out, "true")
+        } else {
+            std::append_str(out, "false")
+        }
+    } else if code == 9 {
+        push(out, '[')
+        for i in 0..len(n.kids) {
+            if i > 0 {
+                std::append_str(out, ", ")
+            }
+            append_value(doc, n.kids[i], out)
+        }
+        push(out, ']')
+    } else if code == 10 {
+        push(out, '{')
+        for i in 0..len(n.kids) {
+            if i > 0 {
+                std::append_str(out, ", ")
+            }
+            append_node_key(doc, n.kids[i], out)
+            std::append_str(out, " = ")
+            append_value(doc, n.kids[i], out)
+        }
+        push(out, '}')
+    } else {
+        append_date_time(out, doc.dates[n.ival])
+    }
+}
+
+// How a table member is written: 0 as `key = value`, 1 as a `[table]`
+// section, 2 as `[[array of tables]]` sections (an array that is not empty
+// and holds only tables).
+fn section_class(doc: &Document, id: i32) -> i32 {
+    let code = code_of(doc, id)
+    if code == 10 {
+        return 1
+    }
+    if code != 9 {
+        return 0
+    }
+    let n = &doc.nodes[id]
+    if len(n.kids) == 0 {
+        return 0
+    }
+    for kid in n.kids {
+        if !is_table(doc, kid) {
+            return 0
+        }
+    }
+    return 2
+}
+
+// Whether table `id` has members and all of them are written as sections.
+// Such a table needs no header of its own: its sections' headers name it.
+fn only_sections(doc: &Document, id: i32) -> bool {
+    let count = child_count(doc, id)
+    for i in 0..count {
+        if section_class(doc, child_at(doc, id, i)) == 0 {
+            return false
+        }
+    }
+    return count > 0
+}
+
+fn append_header(out: &mut bytes, base: i32, path: &bytes, tables: bool) {
+    if len(out) > base {
+        push(out, '\n')
+    }
+    push(out, '[')
+    if tables {
+        push(out, '[')
+    }
+    std::append_bytes(out, path)
+    push(out, ']')
+    if tables {
+        push(out, ']')
+    }
+    push(out, '\n')
+}
+
+// Write the members of table `id`, whose header (named `path`) is already
+// written: first the plain values, then the tables and arrays of tables.
+fn append_table(doc: &Document, id: i32, path: &mut bytes, base: i32, out: &mut bytes) {
+    let count = child_count(doc, id)
+    for i in 0..count {
+        let member = child_at(doc, id, i)
+        if section_class(doc, member) == 0 {
+            append_node_key(doc, member, out)
+            std::append_str(out, " = ")
+            append_value(doc, member, out)
+            push(out, '\n')
+        }
+    }
+    for i in 0..count {
+        let member = child_at(doc, id, i)
+        let class = section_class(doc, member)
+        if class != 0 {
+            let mark = len(path)
+            if mark > 0 {
+                push(path, '.')
+            }
+            append_node_key(doc, member, path)
+            if class == 1 {
+                if !only_sections(doc, member) {
+                    append_header(out, base, path, false)
+                }
+                append_table(doc, member, path, base, out)
+            } else {
+                for k in 0..child_count(doc, member) {
+                    append_header(out, base, path, true)
+                    append_table(doc, child_at(doc, member, k), path, base, out)
+                }
+            }
+            while len(path) > mark {
+                let dropped = pop(path)
+            }
+        }
+    }
+}
+
+/// Appends the whole document to `out` as TOML 1.0.0 text that `parse` reads back to an `equal` document. In each table the plain values come first as `key = value` lines in their order, then each sub-table as a `[section]` and each non-empty array holding only tables as `[[sections]]`; other arrays, and tables inside them, are written inline. A table whose members are all sections gets no header of its own. Keys are bare when they can be and quoted otherwise; strings are basic strings on one line with escapes; floats use the shortest text that reads back to the same value. Comments and the original layout are not kept. Linear time.
+pub fn serialize(doc: &Document, out: &mut bytes) {
+    let done = serialize_table(doc, 0, out)
+}
+
+/// Appends table `id` to `out` as a TOML document of its own, in the form `serialize` uses, with section names relative to that table. `serialize_table(&doc, 0, &mut out)` is `serialize`. Returns false and appends nothing when `id` is not a table.
+pub fn serialize_table(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if !is_table(doc, id) {
+        return false
+    }
+    var path: bytes = seq_new()
+    let base = len(out)
+    append_table(doc, id, &mut path, base, out)
+    return true
+}
+
+/// Appends node `id` to `out` as one TOML value on a single line, without a newline: a scalar as `serialize` writes it, an array as `[1, 2]`, a table as an inline table `{a = 1}`. Returns false and appends nothing when `id` names no node.
+pub fn serialize_value(doc: &Document, id: i32, out: &mut bytes) -> bool {
+    if !valid(doc, id) {
+        return false
+    }
+    append_value(doc, id, out)
+    return true
+}

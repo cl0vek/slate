@@ -1,0 +1,22 @@
+title = "Service configuration"
+started = 2024-03-09T12:30:45.5+01:00
+
+[server]
+host = "0.0.0.0"
+port = 8_080
+timeout = 2.5e0     # seconds
+tls.enabled = true
+tls.cert = 'C:\certs\server.pem'
+
+[[server.routes]]
+path = "/"
+methods = ["GET"]
+
+[[server.routes]]
+path = "/upload"
+methods = ["POST", "PUT"]
+limits = { body = 0x100000, rate = 10 }
+
+[maintenance]
+window = 02:00:00
+next = 2024-04-01

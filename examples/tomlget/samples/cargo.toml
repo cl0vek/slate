@@ -1,0 +1,49 @@
+# A manifest in the style of Cargo.toml.
+
+[package]
+name = "example-crate"
+version = "1.4.2"
+edition = "2021"
+authors = ["Ada Example <ada@example.com>", "Bo Sample <bo@example.com>"]
+description = """
+A crate that exists \
+    only as a sample document."""
+license = "MIT OR Apache-2.0"
+include = [
+    "src/**/*.rs",   # sources
+    "Cargo.toml",
+]
+
+[lib]
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "tool"
+path = "src/bin/tool.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "helper"
+path = 'src\bin\helper.rs'
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"], optional = true }
+log = "0.4"
+
+[dependencies.tokio]
+version = "1"
+features = ["rt", "net", "macros"]
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["winuser"] }
+
+[features]
+default = ["cli"]
+cli = ["dep:serde"]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+debug = false
+codegen-units = 0x1
